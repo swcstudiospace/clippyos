@@ -13,7 +13,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-            runs-on: [self-hosted, linux]
+            runs-on: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             node-dist: node-linux-x64
             ext: ''
