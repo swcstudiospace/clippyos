@@ -165,9 +165,11 @@ export async function listGrokBotWork(status?: GrokBotWorkStatus): Promise<GrokB
 export async function claimGrokBotWork(id?: string): Promise<GrokBotWorkItem | null> {
   await importLegacyWork();
   await reconcileGrokBotWork();
-  const candidates = await selectGrokBotWork({ id, statuses: ["queued"], limit: 10, oldest: true });
+  // An explicit id re-claims work already claimed (idempotent retry); anonymous claims take queued only.
+  const from: GrokBotWorkStatus[] = id ? ["queued", "claimed"] : ["queued"];
+  const candidates = await selectGrokBotWork({ id, statuses: from, limit: 10, oldest: true });
   for (const candidate of candidates) {
-    const claimed = await transitionGrokBotWork(candidate.id, ["queued"], {
+    const claimed = await transitionGrokBotWork(candidate.id, from, {
       status: "claimed",
       claimed_at: nowIso(),
       lease_until: new Date(Date.now() + WORK_LEASE_MS).toISOString(),

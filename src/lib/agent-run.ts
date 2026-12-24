@@ -1,5 +1,5 @@
 /** Pure control flow of an agent run over its phase graph. Effects are injected. */
-import type { AgentPlanStep } from "./agent.ts";
+import { AGENT_MAX_STEPS, type AgentPlanStep } from "./agent.ts";
 import type { Continuum } from "./continuum.ts";
 
 export type StepOutcome =
@@ -34,6 +34,7 @@ export async function drivePlan(input: {
   const held: string[] = [];
   let steps = 0;
   for (const [index, step] of plan.entries()) {
+    if (index >= AGENT_MAX_STEPS) return { kind: "stopped", reason: "MAX_STEPS" };
     const nodeId = stepNodeId(step, index);
     const finish = step.tool === "clipping.finish";
     steps = index + 1;
