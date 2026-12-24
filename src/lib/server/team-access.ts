@@ -278,11 +278,10 @@ async function createCredentialUser(
   if (existing) throw new Error("Could not create account");
   const ctx = await auth.$context;
   const hashed = await ctx.password.hash(password);
-  const user = await ctx.internalAdapter.createUser({
-    name,
-    email,
-    emailVerified: true,
-  });
+  const user = await ctx.internalAdapter.createUser(
+    { name, email, emailVerified: true },
+    { method: "admin" },
+  );
   await ctx.internalAdapter.createAccount({
     userId: user.id,
     providerId: "credential",

@@ -18,7 +18,8 @@ export function AppErrorComponent({ error, reset }: ErrorComponentProps) {
           Something went wrong
         </h1>
         <p className="mt-2 break-words text-body text-muted">
-          {error.message || "An unexpected error occurred. Try reloading the page."}
+          {(error instanceof Error && error.message) ||
+            "An unexpected error occurred. Try reloading the page."}
         </p>
         {typeof reset === "function" ? (
           <Button className="mt-6" onClick={reset}>
