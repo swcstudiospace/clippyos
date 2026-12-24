@@ -68,7 +68,7 @@ function workTone(status: GrokBotWorkStatus): "green" | "orange" | "red" | "blue
   if (status === "succeeded") return "green";
   if (status === "failed" || status === "cancelled") return "red";
   if (status === "claimed") return "blue";
-  if (status === "queued") return "orange";
+  if (status === "queued" || status === "held") return "orange";
   return "neutral";
 }
 

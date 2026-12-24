@@ -19,9 +19,12 @@ import {
 import {
   getAgentRun,
   insertIteration,
+  leaseAgentRun,
   listAgentRuns,
   patchAgentRun,
+  releaseAgentRunLease,
 } from "@/lib/server/agent.server";
+import { agentRunGraph, continuum } from "@/lib/server/continuum.server";
 import { explainAgentToolError } from "@/lib/agent";
 import type { JsonValue } from "@/lib/skills";
 import {
@@ -80,7 +83,6 @@ export type MediaFetchJobState = {
   prompt: string | null;
   startedAt: string;
   deadlineAt: string;
-  lockUntil: string | null;
   lastProgress: string | null;
   iterationIndex: number;
   probe: { title: string; durationSec: number | null } | null;
@@ -92,8 +94,9 @@ export type MediaFetchJobState = {
   exportBudget?: { count: number; credits: number | null } | null;
 };
 
-const LOCK_MS = 25_000;
-/** ~12 min of back-to-back transient failures (one tick per LOCK_MS) before the run fails visibly. */
+/** Lease on a run while one tick works it; renewed for as long as the tick runs. */
+const LEASE_MS = 60_000;
+/** Back-to-back transient failures (one per tick) before the run fails visibly. */
 const MAX_TRANSIENT_ERRORS = 30;
 const LABELS = { purpose: "media-fetch-job", app: "clippyos" } as const;
 
@@ -131,10 +134,15 @@ async function saveState(
   runId: string,
   outputs: Record<string, JsonValue> | null | undefined,
   state: MediaFetchJobState,
+  leaseToken?: string,
 ): Promise<void> {
-  await patchAgentRun(runId, {
-    outputs: { ...(outputs ?? {}), mediaFetch: state as unknown as JsonValue },
-  });
+  const saved = await patchAgentRun(
+    runId,
+    { outputs: { ...(outputs ?? {}), mediaFetch: state as unknown as JsonValue } },
+    { leaseToken },
+  );
+  // Another tick owns the run now; this one must not write over it.
+  if (!saved) throw new Error("LEASE_LOST");
 }
 
 async function progress(runId: string, state: MediaFetchJobState, message: string): Promise<void> {
@@ -277,7 +285,6 @@ export async function startMediaFetchJob(input: {
     prompt: input.prompt,
     startedAt: new Date(now).toISOString(),
     deadlineAt: new Date(now + MEDIA_JOB_MAX_MS).toISOString(),
-    lockUntil: null,
     lastProgress: null,
     iterationIndex: run.iterationCount + 1,
     probe: null,
@@ -317,10 +324,30 @@ export async function startMediaFetchJob(input: {
   return state;
 }
 
-/** One bounded, idempotent step of the job. Safe to call from polling and cron concurrently. */
-export async function tickMediaFetchJob(
-  runId: string,
-): Promise<"idle" | "advanced" | "done" | "failed"> {
+type TickResult = "idle" | "advanced" | "done" | "failed";
+
+/**
+ * One bounded step of the job. Polling and cron call this concurrently; the run lease lets only
+ * one of them work at a time, so paid Crayo calls are never issued twice.
+ */
+export async function tickMediaFetchJob(runId: string): Promise<TickResult> {
+  const token = crypto.randomUUID();
+  if (!(await leaseAgentRun(runId, token, LEASE_MS))) return "idle";
+  const renew = setInterval(() => {
+    void leaseAgentRun(runId, token, LEASE_MS, true).catch(() => {});
+  }, LEASE_MS / 3);
+  try {
+    return await tickLeased(runId, token);
+  } catch (error) {
+    if (error instanceof Error && error.message === "LEASE_LOST") return "idle";
+    throw error;
+  } finally {
+    clearInterval(renew);
+    await releaseAgentRunLease(runId, token).catch(() => {});
+  }
+}
+
+async function tickLeased(runId: string, token: string): Promise<TickResult> {
   const run = await getAgentRun(runId);
   if (!run || run.status !== "waiting_resource" || run.errorCode !== MEDIA_FETCH_ERROR_CODE)
     return "idle";
@@ -351,15 +378,14 @@ export async function tickMediaFetchJob(
     return "idle";
   }
   const now = Date.now();
-  if (state.lockUntil && Date.parse(state.lockUntil) > now) return "idle";
-  state.lockUntil = new Date(now + LOCK_MS).toISOString();
-  await saveState(runId, run.outputs, state);
+  const graph = agentRunGraph(runId);
+  const save = () => saveState(runId, run.outputs, state, token);
+  const segmentNode = (seg: SegmentState) => `segment:${state.startedAt}:${seg.index}`;
 
   const fail = async (code: string, detail: string) => {
     state.phase = "failed";
     state.error = detail;
-    state.lockUntil = null;
-    await saveState(runId, run.outputs, state);
+    await save();
     const summary = `${explainAgentToolError(code)}\n\nProvider said: ${scrub(detail)}`.slice(
       0,
       800,
@@ -378,6 +404,7 @@ export async function tickMediaFetchJob(
       summary,
       finishedAt: new Date().toISOString(),
     });
+    await continuum.holdActive(graph, code);
     await deleteSandbox(state.sandboxId);
     return "failed" as const;
   };
@@ -445,7 +472,7 @@ export async function tickMediaFetchJob(
               : `“${state.probe.title || "video"}” is ${mins} min long — splitting into ${plan.segments.length} segments of ~${Math.round(plan.segmentSeconds / 60)} min, ${plan.clipsPerSegment} clips each (${plan.totalClips} Crayo credits). Downloading segment 1.`,
           );
         }
-        await saveState(runId, run.outputs, { ...state, lockUntil: null });
+        await save();
         return "advanced";
       }
 
@@ -525,6 +552,7 @@ export async function tickMediaFetchJob(
           seg.uploadId = upload.id;
           seg.state = "uploading";
           state.phase = "uploading";
+          await save();
           await progress(
             runId,
             state,
@@ -548,6 +576,13 @@ export async function tickMediaFetchJob(
             const code = Number(put.status ?? 0);
             if (code >= 200 && code < 300) {
               seg.assetId = await crayoCompleteUpload(seg.uploadId);
+              // AutoClip spends credits. A node that is already active means an earlier tick
+              // may have submitted it without recording the id, so it is not sent again.
+              if (!(await continuum.enter(graph, segmentNode(seg))))
+                return await fail(
+                  "CRAYO_FAILED",
+                  `Segment ${seg.index + 1} may already be in AutoClip. Check Crayo before starting again.`,
+                );
               const job = (await crayoCreateAutoclip({
                 assetId: seg.assetId,
                 clipCount: state.clipsPerSegment ?? state.clipCount,
@@ -563,6 +598,7 @@ export async function tickMediaFetchJob(
                 );
               seg.autoclipId = autoclipId;
               seg.state = "autoclipping";
+              await save();
               await progress(
                 runId,
                 state,
@@ -591,7 +627,7 @@ export async function tickMediaFetchJob(
           `All ${state.segments.length} segment(s) are in Crayo. Waiting for AutoClip to finish (Crayo can take several minutes per job).`,
         );
       }
-      await saveState(runId, run.outputs, { ...state, lockUntil: null });
+      await save();
       return "advanced";
     }
 
@@ -616,6 +652,12 @@ export async function tickMediaFetchJob(
             bytes: null,
           }));
           seg.state = "done";
+          await continuum.send(
+            graph,
+            segmentNode(seg),
+            "LAND",
+            `crayo:autoclip:${seg.autoclipId}`,
+          );
           await progress(
             runId,
             state,
@@ -657,7 +699,7 @@ export async function tickMediaFetchJob(
           `Exporting ${budget.count} clip(s) to the Library${credits != null ? ` (${credits} export credits available)` : ""}.`,
         );
       }
-      await saveState(runId, run.outputs, { ...state, lockUntil: null });
+      await save();
       return "advanced";
     }
 
@@ -679,8 +721,22 @@ export async function tickMediaFetchJob(
       const batch = active.slice(0, EXPORT_CONCURRENCY);
       for (const clip of batch) {
         const before = clip.status;
-        const next = await exportClipStep(clip, ctx, deps);
+        const node = `clip:${clip.projectId}`;
+        // Submitting an export spends a credit: claim the clip before asking for one.
+        const claimed = before !== "pending" || (await continuum.enter(graph, node));
+        const next = claimed
+          ? await exportClipStep(clip, ctx, deps)
+          : {
+              ...clip,
+              status: "failed" as const,
+              error: "Export may already have been requested; check Crayo, then retry this clip.",
+            };
         Object.assign(clip, next);
+        await save();
+        if (next.status === "stored")
+          await continuum.send(graph, node, "LAND", `asset:${next.assetId}`);
+        else if (next.status === "failed")
+          await continuum.hold(graph, node, next.error ?? "EXPORT_FAILED");
         const all = state.segments.flatMap((seg) => seg.clips ?? []);
         const idx = all.indexOf(clip) + 1;
         if (next.status === "stored" && before !== "stored") {
@@ -702,24 +758,24 @@ export async function tickMediaFetchJob(
       const all = state.segments.flatMap((seg) => seg.clips ?? []);
       if (all.every((c) => c.status === "stored" || c.status === "failed")) {
         state.phase = "done";
-        state.lockUntil = null;
         const stored = all.filter((c) => c.status === "stored");
         const failed = all.filter((c) => c.status === "failed");
         const summary = `AutoClip finished: ${stored.length} clip(s) in the Library${failed.length ? `, ${failed.length} failed` : ""} from “${state.probe?.title ?? "video"}”. ${stored
           .map((c) => c.title)
           .slice(0, 8)
           .join(" · ")}`;
-        await saveState(runId, run.outputs, state);
-        await insertIteration({
+        await save();
+        // Landing needs a stored clip; a job that produced none is held, not succeeded.
+        const proof = await insertIteration({
           runId,
           index: state.iterationIndex + 1,
-          kind: "complete",
+          kind: stored.length ? "complete" : "error",
           resultSummary: summary.slice(0, 2000),
-          status: "ok",
-        }).catch(() => {});
-        await patchAgentRun(runId, {
-          status: "succeeded",
-          errorCode: null,
+          status: stored.length ? "ok" : "error",
+        });
+        const finished = await patchAgentRun(runId, {
+          status: stored.length ? "succeeded" : "failed",
+          errorCode: stored.length ? null : "EXPORT_FAILED",
           summary: summary.slice(0, 800),
           finishedAt: new Date().toISOString(),
           outputs: {
@@ -734,13 +790,16 @@ export async function tickMediaFetchJob(
             })) as unknown as JsonValue,
           },
         });
-        return "done";
+        if (finished && stored.length)
+          await continuum.landHeld(graph, MEDIA_FETCH_ERROR_CODE, `iteration:${proof.id}`);
+        return stored.length ? "done" : "failed";
       }
-      await saveState(runId, run.outputs, { ...state, lockUntil: null });
+      await save();
       return "advanced";
     }
     return "idle";
   } catch (error) {
+    if (error instanceof Error && error.message === "LEASE_LOST") throw error;
     const code =
       error instanceof CrayoApiError
         ? error.code
@@ -748,11 +807,10 @@ export async function tickMediaFetchJob(
           ? error.message
           : "MEDIA_FETCH_FAILED";
     const detail = error instanceof Error ? error.message : "unknown error";
-    // Transient sandbox/API hiccups: release the lock and let the next tick retry, unless fatal.
+    // Transient sandbox/API hiccups: let the next tick retry, unless fatal.
     if (code === "MEDIA_FETCH_FAILED" && !/not found|does not exist|deleted/i.test(detail)) {
       const attempts = (state.transientErrors ?? 0) + 1;
       state.transientErrors = attempts;
-      state.lockUntil = null;
       console.error("[media-fetch-job] transient", runId, attempts, scrub(detail));
       if (attempts >= MAX_TRANSIENT_ERRORS) {
         return await fail(
@@ -768,7 +826,7 @@ export async function tickMediaFetchJob(
           `Retrying (attempt ${attempts}) after a transient error: ${scrub(detail)}`,
         );
       }
-      await saveState(runId, run.outputs, state).catch(() => {});
+      await save().catch(() => {});
       return "idle";
     }
     return await fail(code, detail);

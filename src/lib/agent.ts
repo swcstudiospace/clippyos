@@ -129,6 +129,8 @@ export type AgentRun = {
   cancelRequested: boolean;
   deadlineAt: string | null;
   startedAt: string;
+  /** Heartbeat of the process working the run. */
+  updatedAt?: string | null;
   finishedAt: string | null;
   createdBy: string | null;
   triggeredByTeamMemberId: string | null;
@@ -667,6 +669,15 @@ export const CLIPPING_TOOL_NAMES = [
 
 export function isAgentBusy(status: AgentRunStatus): boolean {
   return AGENT_ACTIVE_STATUSES.includes(normalizeRunStatus(status));
+}
+
+/** A held run that the operator can RESUME at the step that did not finish. */
+export function isRunResumable(run: { status: AgentRunStatus; errorCode: string | null }): boolean {
+  const status = normalizeRunStatus(run.status);
+  return (
+    (status === "failed" || status === "waiting_human" || status === "waiting_resource") &&
+    run.errorCode !== "MEDIA_FETCH"
+  );
 }
 
 export function agentStatusTone(

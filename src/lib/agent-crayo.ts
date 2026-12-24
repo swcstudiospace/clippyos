@@ -204,3 +204,41 @@ export function crayoIngestFieldsFromGoal(goal: string): { url: string; title: s
   const title = /title=([^\n]+)/i.exec(goal)?.[1]?.trim() ?? "";
   return { url, title };
 }
+
+const STEP_ARG_DEFAULTS: Record<
+  string,
+  { fromGoal: (goal: string) => Record<string, string | number>; keys: string[] }
+> = {
+  "crayo.run_short": { fromGoal: crayoShortFieldsFromGoal, keys: ["prompt", "script"] },
+  "crayo.run_autoclip": { fromGoal: crayoAutoclipFieldsFromGoal, keys: ["url", "clipCount"] },
+  "crayo.generate_voiceover": {
+    fromGoal: crayoVoiceoverFieldsFromGoal,
+    keys: ["script", "voiceId", "title"],
+  },
+  "crayo.generate_image": {
+    fromGoal: crayoImageFieldsFromGoal,
+    keys: ["prompt", "aspectRatio"],
+  },
+  "crayo.import_asset": { fromGoal: crayoImportFieldsFromGoal, keys: ["url", "name"] },
+  "crayo.export_project": { fromGoal: crayoExportFieldsFromGoal, keys: ["projectId"] },
+  "crayo.ingest_to_library": { fromGoal: crayoIngestFieldsFromGoal, keys: ["url", "title"] },
+};
+
+/** Fill the tool arguments a plan left blank from the run's goal text. */
+export function fillStepArgs(
+  tool: string,
+  args: Record<string, unknown>,
+  goal: string,
+): Record<string, unknown> {
+  const rule = STEP_ARG_DEFAULTS[tool];
+  if (!rule) return args;
+  const fields = rule.fromGoal(goal);
+  const out = { ...args };
+  for (const key of rule.keys) {
+    const value = out[key];
+    const blank =
+      key === "clipCount" ? value == null : typeof value !== "string" || !value.trim();
+    if (blank && fields[key]) out[key] = fields[key];
+  }
+  return out;
+}

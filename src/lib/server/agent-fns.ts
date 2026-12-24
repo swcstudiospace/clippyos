@@ -17,8 +17,11 @@ export const getAgentRunFn = createServerFn({ method: "GET" })
   .handler(async ({ context, data: id }) => {
     if (!context.userId) throw new Error("Unauthorized");
     const { getAgentRunDetail } = await import("@/lib/server/agent.server");
-    const detail = await getAgentRunDetail(id);
+    let detail = await getAgentRunDetail(id);
     if (!detail) throw new Error("JOB_MISSING");
+    // The open run is reconciled on poll, so a lost process shows up without waiting for cron.
+    const { holdIfStale } = await import("@/lib/server/agent-loop.server");
+    if (await holdIfStale(detail.run)) detail = (await getAgentRunDetail(id)) ?? detail;
     if (detail.run.status === "waiting_resource" && detail.run.errorCode === "MEDIA_FETCH") {
       // The Agent tab polls every ~1.2s while parked; each poll advances the background fetch.
       const job = import("@/lib/server/media-fetch-job.server")
@@ -73,6 +76,16 @@ export const cancelAgentRunFn = createServerFn({ method: "POST" })
     if (!context.userId) throw new Error("Unauthorized");
     const { cancelAgentRun } = await import("@/lib/server/agent-loop.server");
     await cancelAgentRun(id);
+    return { ok: true as const };
+  });
+
+export const resumeAgentRunFn = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator((id: unknown) => z.string().min(1).parse(id))
+  .handler(async ({ context, data: id }) => {
+    if (!context.userId) throw new Error("Unauthorized");
+    const { resumeAgentRun } = await import("@/lib/server/agent-loop.server");
+    await resumeAgentRun(id, context.userId);
     return { ok: true as const };
   });
 

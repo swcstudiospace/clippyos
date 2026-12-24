@@ -21,27 +21,8 @@ export const Route = createFileRoute("/api/cron/ops")({
         if (!authorizeCronRequest(request)) {
           return json(401, { error: { code: "UNAUTHORIZED", message: "Cron auth failed." } });
         }
-        let linearSwept = 0;
-        try {
-          const { sweepLinearQueue } = await import("@/lib/server/linear.server");
-          linearSwept = await sweepLinearQueue(8);
-        } catch {
-          linearSwept = 0;
-        }
-        let mediaFetchTicked = 0;
-        try {
-          const { tickPendingMediaFetchJobs } = await import("@/lib/server/media-fetch-job.server");
-          mediaFetchTicked = await tickPendingMediaFetchJobs(5);
-        } catch {
-          mediaFetchTicked = 0;
-        }
-        let mediaFetchSandboxesReaped = 0;
-        try {
-          const { reapStaleMediaFetchSandboxes } = await import("@/lib/server/media-fetch-job.server");
-          mediaFetchSandboxesReaped = await reapStaleMediaFetchSandboxes();
-        } catch {
-          mediaFetchSandboxesReaped = 0;
-        }
+        const { runReconcilers } = await import("@/lib/server/reconcile.server");
+        const { counts, failed } = await runReconcilers();
         let machineState = "unknown";
         try {
           const { getSocialMachineStatus } = await import("@/lib/server/daytona.server");
@@ -51,10 +32,9 @@ export const Route = createFileRoute("/api/cron/ops")({
           machineState = "unknown";
         }
         return json(200, {
-          ok: true,
-          linearSwept,
-          mediaFetchTicked,
-          mediaFetchSandboxesReaped,
+          ok: failed.length === 0,
+          ...counts,
+          failed,
           machineState,
           startedMachine: false,
           note: "Cron never starts the Social Machine. Idle pause is owned by Daytona. Hibernate is pause, not destroy.",

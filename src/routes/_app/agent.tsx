@@ -1,7 +1,7 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { Bot, PanelLeft, PanelRight, Square } from "lucide-react";
+import { Bot, PanelLeft, PanelRight, Play, Square } from "lucide-react";
 import {
   AGENT_PRESETS,
   AGENT_PRESET_COPY,
@@ -11,6 +11,7 @@ import {
   agentStatusLabel,
   agentStatusTone,
   isAgentBusy,
+  isRunResumable,
   presetCopy,
   allowlistForPreset,
   type AgentPreset,
@@ -21,6 +22,7 @@ import {
   cancelAgentRunFn,
   getAgentRunFn,
   listAgentRunsFn,
+  resumeAgentRunFn,
   startAgentRunFn,
 } from "@/lib/server/agent-fns";
 import { getLlmSnapshot } from "@/lib/server/llm-fns";
@@ -141,6 +143,15 @@ function AgentPage() {
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: agentRunQueryKey(runId ?? "") });
       toast.success("Run cancelled");
+    },
+    onError: (error) => toast.error(userFacingErrorMessage(error)),
+  });
+
+  const resume = useMutation({
+    mutationFn: () => resumeAgentRunFn({ data: runId! }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: agentRunQueryKey(runId ?? "") });
+      toast.success("Run resumed");
     },
     onError: (error) => toast.error(userFacingErrorMessage(error)),
   });
@@ -317,6 +328,15 @@ function AgentPage() {
           Crayo isn’t connected. Paste your Crayo API key in Settings → Add-ons → Crayo.ai and run
           Test.
         </p>
+      ) : null}
+
+      {detailQuery.data && isRunResumable(detailQuery.data.run) ? (
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={() => resume.mutate()} disabled={resume.isPending} className="min-h-11">
+            <Play className="size-4" aria-hidden="true" />
+            Resume run
+          </Button>
+        </div>
       ) : null}
 
       {detailQuery.data &&

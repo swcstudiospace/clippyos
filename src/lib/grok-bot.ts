@@ -24,7 +24,7 @@ export const GROK_BOT_CONNECTION_LABELS: Record<GrokBotConnectionState, string> 
 export const GROK_BOT_WORK_KINDS = ["social_upload", "agent_run", "session_login", "custom"] as const;
 export type GrokBotWorkKind = (typeof GROK_BOT_WORK_KINDS)[number];
 
-export const GROK_BOT_WORK_STATUSES = ["queued", "claimed", "succeeded", "failed", "cancelled"] as const;
+export const GROK_BOT_WORK_STATUSES = ["queued", "claimed", "held", "succeeded", "failed", "cancelled"] as const;
 export type GrokBotWorkStatus = (typeof GROK_BOT_WORK_STATUSES)[number];
 
 export type GrokBotJson =

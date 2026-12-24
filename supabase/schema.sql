@@ -559,8 +559,12 @@ create table if not exists agent_runs (
   created_at       timestamptz not null default now(),
   updated_at       timestamptz not null default now(),
   created_by       text,
-  triggered_by_team_member_id text
+  triggered_by_team_member_id text,
+  lease_token      text,
+  lease_until      timestamptz
 );
+alter table agent_runs add column if not exists lease_token text;
+alter table agent_runs add column if not exists lease_until timestamptz;
 create index if not exists agent_runs_started_idx on agent_runs (started_at desc);
 create index if not exists agent_runs_idempotency_idx on agent_runs (idempotency_key);
 
@@ -580,6 +584,36 @@ create table if not exists agent_iterations (
   created_at           timestamptz not null default now()
 );
 create index if not exists agent_iterations_run_idx on agent_iterations (run_id, idx);
+
+create table if not exists continuum_transitions (
+  graph_id    text not null,
+  node_id     text not null,
+  seq         integer not null,
+  from_state  text not null,
+  to_state    text not null,
+  event       text not null,
+  note        text,
+  at          timestamptz not null default now(),
+  primary key (graph_id, node_id, seq)
+);
+
+create table if not exists grok_bot_work (
+  id            text primary key,
+  kind          text not null,
+  status        text not null,
+  title         text not null,
+  brief         text not null,
+  payload_json  text not null default '{}',
+  result_json   text,
+  error         text,
+  created_at    timestamptz not null default now(),
+  claimed_at    timestamptz,
+  lease_until   timestamptz,
+  completed_at  timestamptz
+);
+create index if not exists grok_bot_work_status_idx on grok_bot_work (status, created_at);
+alter table if exists public.continuum_transitions enable row level security;
+alter table if exists public.grok_bot_work enable row level security;
 
 alter table if exists public.skills enable row level security;
 alter table if exists public.skill_runs enable row level security;
