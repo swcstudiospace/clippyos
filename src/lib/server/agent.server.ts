@@ -402,7 +402,7 @@ export async function patchAgentRun(
   // (resume, cancel) names the statuses it expects.
   const cancelling = patch.status === "cancelled";
   return updateRun(id, db, {
-    from: guard.from ?? OPEN_STATUSES,
+    from: guard.from ?? (patch.status ? OPEN_STATUSES : undefined),
     notCancelRequested: Boolean(patch.status) && !cancelling,
     leaseToken: guard.leaseToken,
   });

@@ -723,7 +723,7 @@ async function tickLeased(runId: string, token: string): Promise<TickResult> {
         const before = clip.status;
         const node = `clip:${clip.projectId}`;
         // Submitting an export spends a credit: claim the clip before asking for one.
-        const claimed = await continuum.enter(graph, node);
+        const claimed = before !== "pending" || (await continuum.enter(graph, node));
         const next = claimed
           ? await exportClipStep(clip, ctx, deps)
           : {
@@ -737,7 +737,6 @@ async function tickLeased(runId: string, token: string): Promise<TickResult> {
           await continuum.send(graph, node, "LAND", `asset:${next.assetId}`);
         else if (next.status === "failed")
           await continuum.hold(graph, node, next.error ?? "EXPORT_FAILED");
-        else await continuum.hold(graph, node, "EXPORTING");
         const all = state.segments.flatMap((seg) => seg.clips ?? []);
         const idx = all.indexOf(clip) + 1;
         if (next.status === "stored" && before !== "stored") {
