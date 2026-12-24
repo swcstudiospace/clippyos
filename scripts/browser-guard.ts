@@ -5,7 +5,7 @@
  * path from argv, so unchecked they will render `file:///root/.grok/auth.json`
  * into a PNG the agent can read, and write it anywhere.
  */
-import { resolve, sep } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -28,6 +28,16 @@ export function checkedUrl(url: string): string {
     );
   }
   return url;
+}
+
+/**
+ * Directories a capture may write to: the workspace, plus the CI runner's
+ * per-job temp dir when one is set. Empty and relative values are ignored, so a
+ * blank `RUNNER_TEMP` never widens the allowlist to the filesystem root.
+ */
+export function outputRoots(env: NodeJS.ProcessEnv): string[] {
+  const temp = env.RUNNER_TEMP;
+  return temp && isAbsolute(temp) ? ["/workspace", temp] : ["/workspace"];
 }
 
 /** Absolute `target` if it is strictly inside `allowedDirs`, else exit 1. */

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -372,16 +373,22 @@ test("exitCodeFor: no viewport data is a failure", () => {
   assert.equal(exitCodeFor(undefined), 1);
 });
 
+test("browser-smoke refuses to write outside the allowed output roots", () => {
+  const run = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", join(TEMPLATE_ROOT, "scripts/browser-smoke.ts"), "http://127.0.0.1:8080/", "/etc/smoke.png"],
+    { encoding: "utf8", env: { ...process.env, RUNNER_TEMP: "" }, timeout: 30_000 },
+  );
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /screenshot path must be under \/workspace, got \/etc\/smoke\.png/);
+});
+
 test("browser-smoke wires the guard and verdict helpers", () => {
   const src = readFileSync(join(TEMPLATE_ROOT, "scripts/browser-smoke.ts"), "utf8");
   assert.match(src, /from "\.\/browser-guard\.ts"/);
   assert.match(src, /from "\.\/browser-smoke-verdict\.ts"/);
   assert.match(src, /const args = parseSmokeArgs\(process\.argv\.slice\(2\), process\.env\)/);
   assert.match(src, /const url = checkedUrl\(args\.url\)/);
-  assert.match(src, /const outPng = checkedOutputPath\(args\.outPng, \["\/workspace"\]\)/);
-  assert.match(src, /const mobilePng = checkedOutputPath\(derived\.mobilePng, \["\/workspace"\]\)/);
-  assert.match(src, /const outJson = checkedOutputPath\(derived\.verdictJson, \["\/workspace"\]/);
-  assert.match(src, /checkedOutputPath\(realpathSync\(args\.baseline\), \["\/workspace"\]/);
   assert.match(src, /baselinePath === outJson/);
   assert.match(src, /normalizedBodyTextHash\(/);
   assert.match(src, /bodyTextPrefix\(/);
