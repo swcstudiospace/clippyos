@@ -1,0 +1,356 @@
+{
+  "briefHash": "caa90e137d033b7c5288da742d9eb1e414228f0c1658a6c79fa3fef6e4d694ef",
+  "verdict": {
+    "briefHash": "caa90e137d033b7c5288da742d9eb1e414228f0c1658a6c79fa3fef6e4d694ef",
+    "repo": "swcstudiospace/clippyos",
+    "pr": 61,
+    "headSha": "f46a3ba4ac3199f8a0dfdce9ac0e1dd792027edd",
+    "round": 1,
+    "score": {
+      "score": 1,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 4,
+      "openMinors": 0,
+      "openNits": 0,
+      "minorDeduction": 0,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46a3ba4ac3199f8a0dfdce9ac0e1dd792027edd",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "src/lib/agent.ts:isRunResumable and src/routes/_app/agent.tsx show a Resume button for any waiting_resource/failed run except MEDIA_FETCH, but src/lib/server/agent-loop.server.ts:resumeAgentRun reject",
+        "body": "src/lib/agent.ts:isRunResumable and src/routes/_app/agent.tsx show a Resume button for any waiting_resource/failed run except MEDIA_FETCH, but src/lib/server/agent-loop.server.ts:resumeAgentRun rejects every grok-handed run unless requeueHeldGrokBotWork succeeds, and requeueHeldGrokBotWork only requeues bot work with status held. For a grok run whose bot work is queued/claimed (the normal state after startAgentRun enqueues it) or already terminal (succeeded/failed, after applyAgentRunResult), hasGrokBotWork returns true or false respectively but requeueHeldGrokBotWork returns false, so resume throws RUN_NOT_RESUMABLE despite the UI offering Resume. isRunResumable should exclude grok-handed waiting_resource runs whose work is not held, or resume should allow requeueing, otherwise Resume is shown where it can only fail.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46a3ba4ac3199f8a0dfdce9ac0e1dd792027edd",
+        "kind": "security",
+        "severity": "major",
+        "provenance": "panel:security",
+        "location": {
+          "path": "src/lib/server/agent.server.ts",
+          "lineStart": 348,
+          "side": "RIGHT"
+        },
+        "title": "A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpolated input is SQL injection. Use bound parameters ($1, ?) so values never become",
+        "body": "A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpolated input is SQL injection. Use bound parameters ($1, ?) so values never become SQL text.\n\nMatched line: `const rows = await sql.query( `update agent_runs set ${sets.join(\", \")} where ${where.join(\" and \")} returning id`,`",
+        "evidence": "Opengrep 2.1.0, rule corpus v1; CWE-89: Improper Neutralization of Special Elements used in an SQL Command",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46a3ba4ac3199f8a0dfdce9ac0e1dd792027edd",
+        "kind": "security",
+        "severity": "major",
+        "provenance": "panel:security",
+        "location": {
+          "path": "src/lib/server/continuum.server.ts",
+          "lineStart": 58,
+          "side": "RIGHT"
+        },
+        "title": "A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpolated input is SQL injection. Use bound parameters ($1, ?) so values never become",
+        "body": "A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpolated input is SQL injection. Use bound parameters ($1, ?) so values never become SQL text.\n\nMatched line: `const rows = await sql.query( `insert into continuum_transitions (${columns.join(\", \")}) values (${columns.map((_, i) => `$${i + 1}`).join(\", \")})`",
+        "evidence": "Opengrep 2.1.0, rule corpus v1; CWE-89: Improper Neutralization of Special Elements used in an SQL Command",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46a3ba4ac3199f8a0dfdce9ac0e1dd792027edd",
+        "kind": "security",
+        "severity": "major",
+        "provenance": "panel:security",
+        "location": {
+          "path": "src/lib/server/grok-bot-store.server.ts",
+          "lineStart": 67,
+          "side": "RIGHT"
+        },
+        "title": "A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpolated input is SQL injection. Use bound parameters ($1, ?) so values never become",
+        "body": "A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpolated input is SQL injection. Use bound parameters ($1, ?) so values never become SQL text.\n\nMatched line: `await sql.query( `insert into grok_bot_work (${Object.keys(row).join(\", \")}) values (${Object.keys(row)`",
+        "evidence": "Opengrep 2.1.0, rule corpus v1; CWE-89: Improper Neutralization of Special Elements used in an SQL Command",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "6 parts across 25 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "3 finding(s) from 3 match(es) on added lines (25 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "0 AI finding(s) after ceiling enforcement"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/clippyos/clippyos (cwd default)\nmuse: warning: rules file at /home/runner/work/clippyos/clippyos/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: a)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798153657946,
+    "signature": "57b41935d92df8c4c1576e71fb026002b624602cdb2fb5a093a2703d657dd1aa"
+  },
+  "panelScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 0,
+    "openNits": 0,
+    "minorDeduction": 0,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "3 finding(s) from 3 match(es) on added lines (25 file(s) scanned, engine pinned-download)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement"
+    }
+  ],
+  "diff": {
+    "agreed": [
+      "src/lib/server/agent.server.ts|security|A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpol",
+      "src/lib/server/continuum.server.ts|security|A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpol",
+      "src/lib/server/grok-bot-store.server.ts|security|A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpol"
+    ],
+    "panelOnly": [
+      "|correctness|src/lib/agent.ts:isRunResumable and src/routes/_app/agent.tsx show a Resume button for any waiting_resource/failed run e"
+    ],
+    "incumbentOnly": [
+      "src/lib/agent-run.ts|correctness|drivePlan ignores the result of continuum.send LAND and continues as if the step landed. If a concurrent HOLD wins the r",
+      "src/lib/server/agent-loop.server.ts|correctness|resumeAgentRun reconciles agent runs but never reconciles Grok Bot work before has/requeue. hasGrokBotWork sees expired ",
+      "src/lib/server/agent-loop.server.ts|correctness|runStep only stops for cancelled and cancelRequested, never for a run already held as failed or succeeded. After reconci"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 3,
+      "precision": 1,
+      "recall": 0.5
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/clippyos-61-f46a3ba4ac31",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
