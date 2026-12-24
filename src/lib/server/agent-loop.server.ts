@@ -809,20 +809,8 @@ async function runPlan(run: AgentRun, actorId: string): Promise<void> {
 
   const result = await drivePlan({ graphId: graph, plan, continuum, runStep });
   if (result.kind === "stopped") {
-    // Stops returned by runStep already wrote the run's status; MAX_STEPS and
-    // STEP_CLAIMED come from the driver and have not, so hold the run now
-    // rather than leaving it stepping until the stale reconciler holds it.
-    if (result.reason === "MAX_STEPS" || result.reason === "STEP_CLAIMED") {
-      await holdRun(
-        runId,
-        result.reason,
-        result.reason === "MAX_STEPS"
-          ? "The plan reached the step ceiling. Resume to continue at the unfinished step."
-          : "Another executor claimed a step. Check the last step’s result, then Resume.",
-      );
-    } else {
-      await continuum.hold(graph, "run", result.reason);
-    }
+    // Every stop but a claim conflict has already written the run's status.
+    await continuum.hold(graph, "run", result.reason);
     return;
   }
 

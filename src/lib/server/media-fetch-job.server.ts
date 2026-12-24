@@ -722,11 +722,15 @@ async function tickLeased(runId: string, token: string): Promise<TickResult> {
       for (const clip of batch) {
         const before = clip.status;
         const node = `clip:${clip.projectId}`;
-        // Submitting an export spends a credit: claim the clip before asking for one. An
-        // active node from a crashed tick means the clip was claimed but never recorded as
-        // failed, so retry it now; exportClipStep dedupes by library external ref.
-        await continuum.enter(graph, node);
-        const next = await exportClipStep(clip, ctx, deps);
+        // Submitting an export spends a credit: claim the clip before asking for one.
+        const claimed = await continuum.enter(graph, node);
+        const next = claimed
+          ? await exportClipStep(clip, ctx, deps)
+          : {
+              ...clip,
+              status: "failed" as const,
+              error: "Export may already have been requested; check Crayo, then retry this clip.",
+            };
         Object.assign(clip, next);
         await save();
         if (next.status === "stored")

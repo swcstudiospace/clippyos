@@ -1,16 +1,16 @@
 {
-  "briefHash": "8750dd71fd5919a6cbce1e0ccc987f2c3d30b91f209bb62bbeacc1f25de1e6c0",
+  "briefHash": "d474f8d012e157fc1ebf8f5763bf0fa04481590cc1ab5a5e0409d3492aaf20dc",
   "verdict": {
-    "briefHash": "8750dd71fd5919a6cbce1e0ccc987f2c3d30b91f209bb62bbeacc1f25de1e6c0",
+    "briefHash": "d474f8d012e157fc1ebf8f5763bf0fa04481590cc1ab5a5e0409d3492aaf20dc",
     "repo": "swcstudiospace/clippyos",
     "pr": 61,
-    "headSha": "5cf7ff7c61edd5a877c7335fe5c8310cc84ccb5e",
+    "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 7,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
@@ -25,7 +25,75 @@
         "id": "F-1",
         "repo": "swcstudiospace/clippyos",
         "pr": 61,
-        "headSha": "5cf7ff7c61edd5a877c7335fe5c8310cc84ccb5e",
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "src/lib/server/agent.server.ts patchAgentRun only guards status writes (from/notCancelRequested gated on patch.status); outputs/iterationCount-only writes and the heartbeat patch in src/lib/server/age",
+        "body": "src/lib/server/agent.server.ts patchAgentRun only guards status writes (from/notCancelRequested gated on patch.status); outputs/iterationCount-only writes and the heartbeat patch in src/lib/server/agent-loop.server.ts still overwrite cancelled/succeeded runs, so the cancel-not-overwritten claim and the AGENTS.md 'refuses to overwrite a finished or cancelled run' are incomplete.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "src/lib/server/agent-loop.server.ts drivePlan/stepClaim handling: on STEP_CLAIMED runPlan unconditionally does continuum.hold(graph,'run',reason), which can hold the winner-owned active run node when ",
+        "body": "src/lib/server/agent-loop.server.ts drivePlan/stepClaim handling: on STEP_CLAIMED runPlan unconditionally does continuum.hold(graph,'run',reason), which can hold the winner-owned active run node when two executors race a step claim.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "src/lib/server/grok-bot.server.ts claimGrokBotWork narrows from (queued||claimed) by id to queued only; a restarted bot reclaiming its already-claimed item by id now returns null until the 30m lease e",
+        "body": "src/lib/server/grok-bot.server.ts claimGrokBotWork narrows from (queued||claimed) by id to queued only; a restarted bot reclaiming its already-claimed item by id now returns null until the 30m lease expiry instead of immediate reclaim, breaking the prior contract.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "src/lib/server/agent-loop.server.ts removed the AGENT_MAX_STEPS break; drivePlan walks the whole persisted plan with no upper bound where the old loop capped execution.",
+        "body": "src/lib/server/agent-loop.server.ts removed the AGENT_MAX_STEPS break; drivePlan walks the whole persisted plan with no upper bound where the old loop capped execution.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/clippyos",
+        "pr": 61,
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
         "kind": "security",
         "severity": "major",
         "provenance": "panel:security",
@@ -45,10 +113,10 @@
         "rubricVersion": "v2"
       },
       {
-        "id": "F-2",
+        "id": "F-6",
         "repo": "swcstudiospace/clippyos",
         "pr": 61,
-        "headSha": "5cf7ff7c61edd5a877c7335fe5c8310cc84ccb5e",
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
         "kind": "security",
         "severity": "major",
         "provenance": "panel:security",
@@ -68,10 +136,10 @@
         "rubricVersion": "v2"
       },
       {
-        "id": "F-3",
+        "id": "F-7",
         "repo": "swcstudiospace/clippyos",
         "pr": 61,
-        "headSha": "5cf7ff7c61edd5a877c7335fe5c8310cc84ccb5e",
+        "headSha": "f46d0e1c38057fd4fa0a299c86b5d57e4d11205f",
         "kind": "security",
         "severity": "major",
         "provenance": "panel:security",
@@ -95,12 +163,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "7 parts across 26 files"
+        "detail": "6 parts across 25 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 5 confidence 0.85"
+        "detail": "score 3 confidence 0.72"
       },
       {
         "stage": "claude",
@@ -120,7 +188,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "3 finding(s) from 3 match(es) on added lines (26 file(s) scanned, engine cache)"
+        "detail": "3 finding(s) from 3 match(es) on added lines (25 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -229,14 +297,14 @@
         }
       ]
     },
-    "synthesisAt": 1798152309529,
-    "signature": "6a723490b5a3a973322faa6ac137d073d8acb6d8ab50f5cf7ec19ea8d6ca5390"
+    "synthesisAt": 1798152051851,
+    "signature": "f103d543fdeee3286b15424701e08058f57de9fba1047f59177034cb55d6e97e"
   },
   "panelScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 7,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
@@ -247,10 +315,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
+    "openMajors": 6,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -271,7 +339,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "3 finding(s) from 3 match(es) on added lines (26 file(s) scanned, engine pinned-download)"
+      "detail": "3 finding(s) from 3 match(es) on added lines (25 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -285,10 +353,17 @@
       "src/lib/server/continuum.server.ts|security|A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpol",
       "src/lib/server/grok-bot-store.server.ts|security|A query/execute call whose SQL is a template literal with interpolated values builds SQL by string composition: interpol"
     ],
-    "panelOnly": [],
+    "panelOnly": [
+      "|correctness|src/lib/server/agent-loop.server.ts drivePlan/stepClaim handling: on STEP_CLAIMED runPlan unconditionally does continuum",
+      "|correctness|src/lib/server/agent-loop.server.ts removed the AGENT_MAX_STEPS break; drivePlan walks the whole persisted plan with no ",
+      "|correctness|src/lib/server/agent.server.ts patchAgentRun only guards status writes (from/notCancelRequested gated on patch.status); ",
+      "|correctness|src/lib/server/grok-bot.server.ts claimGrokBotWork narrows from (queued||claimed) by id to queued only; a restarted bot "
+    ],
     "incumbentOnly": [
-      "src/lib/server/agent-loop.server.ts|correctness|drivePlan returns stopped with reason MAX_STEPS (or STEP_CLAIMED) without any patchAgentRun status write; runPlan's stop",
-      "src/lib/server/media-fetch-job.server.ts|correctness|On export, if continuum.enter fails because a previous crashed tick left the clip node active, the code fabricates a fai"
+      "src/lib/agent-run.ts|correctness|The old step loop enforced AGENT_MAX_STEPS; drivePlan in src/lib/agent-run.ts walks the entire plan with no equivalent b",
+      "src/lib/server/agent-loop.server.ts|correctness|The executor heartbeat calls patchAgentRun(runId, {}) with no status guard. patchAgentRun only adds the OPEN_STATUSES gu",
+      "src/lib/server/grok-bot.server.ts|correctness|claimGrokBotWork previously accepted queued or claimed for an explicit id, now only selects queued. Re-claiming an alrea",
+      "src/lib/server/media-fetch-job.server.ts|correctness|Export claim is bypassed for any non-pending clip (before !== \"pending\" || enter(...)). A retrying tick whose lease expi"
     ]
   },
   "perLens": [
@@ -301,9 +376,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 4,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -318,7 +393,7 @@
       "raised": 3,
       "matched": 3,
       "precision": 1,
-      "recall": 0.6
+      "recall": 0.42857142857142855
     },
     {
       "lens": "adversary",
@@ -329,7 +404,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/clippyos-61-5cf7ff7c61ed",
+    "runId": "ci-swcstudiospace/clippyos-61-f46d0e1c3805",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
