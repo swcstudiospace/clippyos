@@ -83,6 +83,16 @@ Hard rules:
   not reintroduce them. If a feature needs a key it doesn't have, degrade
   gracefully and surface availability in `/health`.
 
+### 3.3a Agent work is a persisted phase graph
+
+- Runs, steps, media segments and clips are nodes (`proposed → active → held → landed`) in the
+  append-only `continuum_transitions` table (`src/lib/continuum.ts`). Run status is what the UI
+  shows; the node history decides what may execute.
+- Claim a node before a side effect; land it only with evidence. Unfinished or blocked work is
+  held with a reason, never dropped, and continues only through RESUME.
+- No run or queue state may live only in process memory. `patchAgentRun` refuses to overwrite a
+  finished or cancelled run. Periodic repair belongs in `src/lib/server/reconcile.server.ts`.
+
 ### 3.4 Autonomy stays leashed
 
 - Default playbook policies are conservative

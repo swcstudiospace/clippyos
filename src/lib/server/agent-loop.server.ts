@@ -9,6 +9,7 @@ import {
   CRAYO_PLAN_SKELETONS,
   allowlistForPreset,
   explainAgentToolError,
+  isRunResumable,
   isCrayoPreset,
   isFatalAgentToolError,
   normalizePreset,
@@ -16,21 +17,21 @@ import {
   presetSkillSlug,
   type AgentPlanStep,
   type AgentPreset,
+  type AgentRun,
   type ClippingPresetSkill,
 } from "@/lib/agent";
+import { fillStepArgs } from "@/lib/agent-crayo";
 import {
-  crayoAutoclipFieldsFromGoal,
-  crayoExportFieldsFromGoal,
-  crayoImageFieldsFromGoal,
-  crayoImportFieldsFromGoal,
-  crayoIngestFieldsFromGoal,
-  crayoShortFieldsFromGoal,
-  crayoVoiceoverFieldsFromGoal,
-} from "@/lib/agent-crayo";
-import { readLlmRouter, routedChat, routedText } from "@/lib/server/llm-router.server";
-import { xaiRateLimitSnapshot, type XaiChatMessage } from "@/lib/server/xai.server";
+  AGENT_HEARTBEAT_MS,
+  drivePlan,
+  staleRunReason,
+  type StepOutcome,
+} from "@/lib/agent-run";
+import { readLlmRouter, routedText } from "@/lib/server/llm-router.server";
+import { xaiRateLimitSnapshot } from "@/lib/server/xai.server";
 import { readAutomationEnabled, readPlaybookPolicies } from "@/lib/server/autonomy-policy.server";
 import { mediaSourceKind } from "@/lib/media-fetch";
+import { agentRunGraph, continuum } from "@/lib/server/continuum.server";
 import { maybeDistillSkillFromRun } from "@/lib/server/skill-distill.server";
 import { writeAuditLog } from "@/lib/server/autonomy-audit.server";
 import { emitAutonomyEvent } from "@/lib/server/autonomy-events.server";
@@ -40,12 +41,11 @@ import {
   getAgentRun,
   insertAgentRun,
   insertIteration,
+  listAgentRuns,
   patchAgentRun,
 } from "@/lib/server/agent.server";
-import { AGENT_LLM_TOOLS, executeAgentTool } from "@/lib/server/agent-tools.server";
+import { executeAgentTool } from "@/lib/server/agent-tools.server";
 import type { JsonValue } from "@/lib/skills";
-
-const running = new Set<string>();
 
 const SYSTEM = `<role>
 You are the ClippyOS AI Clipping Agent — the autonomous production operator for a clipping agency serving personal-brand YouTube clients. You execute a single stated goal end-to-end: research a channel, generate ideas and titles, brief/generate thumbnails, advance pipeline stages only with evidence, queue library renders, and stage social distribution as drafts. You are methodical, evidence-driven, and conservative about anything that spends money, starts a live machine, or publishes publicly. An honest partial completion beats a fabricated success.
@@ -224,6 +224,7 @@ export async function startAgentRun(input: {
       return { id: existing.id };
     }
   }
+  await reconcileAgentRuns();
   if ((await countActiveAgentRuns()) >= AGENT_MAX_CONCURRENT) {
     throw new Error("AGENT_BUSY");
   }
@@ -267,6 +268,7 @@ export async function startAgentRun(input: {
       status: "waiting_resource",
       summary: "Queued for the Grok Bot computer. Open the Bot so it can claim this run.",
     });
+    await continuum.hold(agentRunGraph(run.id), "run", "GROK_BOT");
     await grok.enqueueGrokBotWork({
       kind: "agent_run",
       title: `Agent: ${goal.slice(0, 80)}`,
@@ -281,7 +283,14 @@ export async function startAgentRun(input: {
     });
     return { id: run.id };
   }
-  const job = executeAgentRun(run.id, input.createdBy).catch(() => {});
+  await runInBackground(run.id, input.createdBy);
+  return { id: run.id };
+}
+
+async function runInBackground(runId: string, actorId: string): Promise<void> {
+  const job = executeAgentRun(runId, actorId).catch((error) => {
+    console.error("[agent-run] executor failed", runId, error);
+  });
   // On Vercel, keep the instance alive for the background run (up to maxDuration). Elsewhere
   // (desktop sidecar, dev server) the promise simply runs to completion in-process.
   try {
@@ -290,19 +299,107 @@ export async function startAgentRun(input: {
   } catch {
     /* not on Vercel */
   }
-  return { id: run.id };
+}
+
+/** Hold a working run that lost its process (or outlived its deadline). Returns true if held. */
+export async function holdIfStale(run: AgentRun): Promise<boolean> {
+  const reason = staleRunReason(run);
+  if (!reason) return false;
+  return holdRun(
+    run.id,
+    reason,
+    reason === "DEADLINE"
+      ? "Hit the wall-clock limit. Resume to continue at the unfinished step."
+      : "The process working this run stopped. Check the last step’s result, then Resume.",
+  );
+}
+
+async function holdRun(runId: string, code: string, summary: string): Promise<boolean> {
+  const held = await patchAgentRun(
+    runId,
+    { status: "failed", errorCode: code, summary, finishedAt: new Date().toISOString() },
+    { from: ["queued", "planning", "stepping", "backoff"] },
+  );
+  if (!held) return false;
+  const graph = agentRunGraph(runId);
+  await continuum.holdActive(graph, code);
+  await continuum.hold(graph, "run", code);
+  await emitRunEvent("agent.run.failed", runId, { reason: code });
+  return true;
+}
+
+export async function reconcileAgentRuns(): Promise<number> {
+  let held = 0;
+  for (const run of await listAgentRuns(100)) {
+    if (await holdIfStale(run)) held += 1;
+  }
+  return held;
+}
+
+/** Explicit RESUME of a held run: it continues at the first step that has not landed. */
+export async function resumeAgentRun(id: string, actorId: string): Promise<void> {
+  const run = await getAgentRun(id);
+  if (!run) throw new Error("JOB_MISSING");
+  const graph = agentRunGraph(id);
+  // Runs from before the phase graph have no node history, so their steps cannot be skipped safely.
+  const node = (await continuum.nodes(graph)).get("run");
+  if (!node || !isRunResumable(run)) throw new Error("RUN_NOT_RESUMABLE");
+  await reconcileAgentRuns();
+  if ((await countActiveAgentRuns()) >= AGENT_MAX_CONCURRENT) throw new Error("AGENT_BUSY");
+  const grok = await import("@/lib/server/grok-bot.server");
+  const botRun = await grok.hasGrokBotWork("runId", id);
+  // A run handed to the bot is only ever resumed there; finished bot work has nothing to requeue.
+  if (
+    (botRun || node.note === "GROK_BOT") &&
+    !(await grok.requeueHeldGrokBotWork("runId", id))
+  ) {
+    throw new Error("RUN_NOT_RESUMABLE");
+  }
+  if (!botRun) await continuum.holdActive(graph, "RESUME");
+  const claimed = await patchAgentRun(
+    id,
+    {
+      status: botRun ? "waiting_resource" : "queued",
+      errorCode: null,
+      summary: botRun ? "Queued again for the Grok Bot computer." : null,
+      finishedAt: null,
+      deadlineAt: new Date(Date.now() + AGENT_MAX_DURATION_MS).toISOString(),
+    },
+    { from: [run.status] },
+  );
+  if (!claimed) throw new Error("RUN_NOT_RESUMABLE");
+  if (!botRun) await runInBackground(id, actorId);
 }
 
 export async function cancelAgentRun(id: string): Promise<void> {
   const run = await getAgentRun(id);
   if (!run) throw new Error("JOB_MISSING");
   if (run.status === "succeeded" || run.status === "cancelled") return;
-  await patchAgentRun(id, {
-    status: "cancelled",
-    cancelRequested: true,
-    finishedAt: new Date().toISOString(),
-    summary: run.summary ?? "Cancelled.",
-  });
+  const cancelled = await patchAgentRun(
+    id,
+    {
+      status: "cancelled",
+      cancelRequested: true,
+      finishedAt: new Date().toISOString(),
+      summary: run.summary ?? "Cancelled.",
+    },
+    {
+      from: [
+        "queued",
+        "planning",
+        "stepping",
+        "backoff",
+        "waiting_human",
+        "waiting_resource",
+        "failed",
+        "running",
+        "paused",
+        "needs_login",
+      ],
+    },
+  );
+  if (!cancelled) return;
+  await continuum.holdActive(agentRunGraph(id), "CANCELLED");
   try {
     const grok = await import("@/lib/server/grok-bot.server");
     await grok.cancelGrokBotWorkByPayload("runId", id);
@@ -368,19 +465,41 @@ async function buildPlan(input: {
   ];
 }
 
+/**
+ * Execute a run from its persisted state. The run node is the claim: one executor wins it, and
+ * every step's outcome is stored before the next one starts.
+ */
 export async function executeAgentRun(runId: string, actorId: string): Promise<void> {
-  if (running.has(runId)) return;
-  running.add(runId);
-  const policies = await readPlaybookPolicies();
+  const run = await getAgentRun(runId);
+  if (!run || run.status === "cancelled" || run.cancelRequested) return;
+  const graph = agentRunGraph(runId);
+  if (!(await continuum.enter(graph, "run"))) return;
+  const beat = setInterval(() => {
+    void patchAgentRun(runId, {}).catch(() => {});
+  }, AGENT_HEARTBEAT_MS);
   try {
-    const run = await getAgentRun(runId);
-    if (!run) return;
-    if (run.status === "cancelled" || run.cancelRequested) return;
+    await runPlan(run, actorId);
+  } catch (error) {
+    console.error("[agent-run] interrupted", runId, error);
+    await holdRun(runId, "INTERRUPTED", "The run was interrupted by an internal error. Resume it.");
+    await continuum.hold(graph, "run", "INTERRUPTED");
+  } finally {
+    clearInterval(beat);
+  }
+}
 
-    await patchAgentRun(runId, { status: "planning" });
-    const allow = allowlistForPreset(run.preset);
-    if (run.preset === "clipping-full-package") allow.add("clipping.run_skill");
-    const plan = await buildPlan({
+async function runPlan(run: AgentRun, actorId: string): Promise<void> {
+  const runId = run.id;
+  const graph = agentRunGraph(runId);
+  const policies = await readPlaybookPolicies();
+  const park = () => continuum.hold(graph, "run", "PARKED");
+
+  if (!(await patchAgentRun(runId, { status: "planning" }))) return void (await park());
+  const allow = allowlistForPreset(run.preset);
+  if (run.preset === "clipping-full-package") allow.add("clipping.run_skill");
+  let plan = run.plan;
+  if (!plan) {
+    plan = await buildPlan({
       runId,
       preset: run.preset,
       goal: run.goal,
@@ -388,7 +507,6 @@ export async function executeAgentRun(runId: string, actorId: string): Promise<v
       skillId: run.skillId,
       allow,
     });
-    await patchAgentRun(runId, { plan, status: "stepping" });
     await insertIteration({
       runId,
       index: 0,
@@ -396,438 +514,385 @@ export async function executeAgentRun(runId: string, actorId: string): Promise<v
       resultSummary: plan.map((step, i) => `${i + 1}. ${step.tool} — ${step.purpose}`).join("\n"),
       status: "ok",
     });
+  }
+  if (!(await patchAgentRun(runId, { plan, status: "stepping" }))) return void (await park());
 
-    const outputs: Record<string, JsonValue> = {};
-    let stepIndex = 0;
-    let finished = false;
+  const outputs: Record<string, JsonValue> = { ...(run.outputs ?? {}) };
 
-    for (const step of plan) {
-      if (finished) break;
-      const live = await getAgentRun(runId);
-      if (!live || live.status === "cancelled" || live.cancelRequested) {
-        await patchAgentRun(runId, { status: "cancelled", finishedAt: new Date().toISOString() });
-        return;
-      }
-      if (live.deadlineAt && Date.parse(live.deadlineAt) < Date.now()) {
-        await patchAgentRun(runId, {
-          status: "failed",
-          errorCode: "DEADLINE",
-          summary: "Hit the wall-clock limit.",
-          finishedAt: new Date().toISOString(),
-        });
-        await emitRunEvent("agent.run.failed", runId, { reason: "DEADLINE" });
-        return;
-      }
-      if (stepIndex >= AGENT_MAX_STEPS) break;
-      if (!allow.has(step.tool)) {
-        await insertIteration({
-          runId,
-          index: stepIndex + 1,
-          kind: "error",
-          stepId: step.id,
-          toolName: step.tool,
-          resultSummary: "Tool not on this run’s allowlist.",
-          status: "error",
-        });
-        continue;
-      }
+  const runStep = async (step: AgentPlanStep, stepIndex: number): Promise<StepOutcome> => {
+    const live = await getAgentRun(runId);
+    if (!live || live.status === "cancelled" || live.cancelRequested) {
+      return { kind: "stop", reason: "CANCELLED" };
+    }
+    if (live.deadlineAt && Date.parse(live.deadlineAt) < Date.now()) {
+      await patchAgentRun(runId, {
+        status: "failed",
+        errorCode: "DEADLINE",
+        summary: "Hit the wall-clock limit.",
+        finishedAt: new Date().toISOString(),
+      });
+      await emitRunEvent("agent.run.failed", runId, { reason: "DEADLINE" });
+      return { kind: "stop", reason: "DEADLINE" };
+    }
+    const note = (kind: "error" | "decide", resultSummary: string) =>
+      insertIteration({
+        runId,
+        index: stepIndex + 1,
+        kind,
+        stepId: step.id,
+        toolName: step.tool,
+        resultSummary,
+        status: "error",
+      });
+    if (!allow.has(step.tool)) {
+      await note("error", "Tool not on this run’s allowlist.");
+      return { kind: "held", reason: "NOT_ALLOWED" };
+    }
 
-      const args: Record<string, unknown> = { ...step.args };
-      if (run.clientId) {
-        args.clientId = run.clientId;
-        if (
-          (step.tool === "clipping.run_skill" || step.tool === "skills.invoke") &&
-          args.arguments &&
-          typeof args.arguments === "object" &&
-          !Array.isArray(args.arguments)
-        ) {
-          args.arguments = {
-            ...(args.arguments as Record<string, unknown>),
-            clientId: run.clientId,
-          };
-        }
-      }
-      if (step.tool === "crayo.run_short") {
-        const fields = crayoShortFieldsFromGoal(run.goal);
-        if (typeof args.prompt !== "string" || !args.prompt.trim()) args.prompt = fields.prompt;
-        if ((typeof args.script !== "string" || !args.script.trim()) && fields.script)
-          args.script = fields.script;
-      }
-      if (step.tool === "crayo.run_autoclip") {
-        const fields = crayoAutoclipFieldsFromGoal(run.goal);
-        if ((typeof args.url !== "string" || !args.url.trim()) && fields.url) args.url = fields.url;
-        if (args.clipCount == null) args.clipCount = fields.clipCount;
-      }
-      if (step.tool === "crayo.generate_voiceover") {
-        const fields = crayoVoiceoverFieldsFromGoal(run.goal);
-        if ((typeof args.script !== "string" || !args.script.trim()) && fields.script)
-          args.script = fields.script;
-        if ((typeof args.voiceId !== "string" || !args.voiceId.trim()) && fields.voiceId)
-          args.voiceId = fields.voiceId;
-        if ((typeof args.title !== "string" || !args.title.trim()) && fields.title)
-          args.title = fields.title;
-      }
-      if (step.tool === "crayo.generate_image") {
-        const fields = crayoImageFieldsFromGoal(run.goal);
-        if ((typeof args.prompt !== "string" || !args.prompt.trim()) && fields.prompt)
-          args.prompt = fields.prompt;
-        if (
-          (typeof args.aspectRatio !== "string" || !args.aspectRatio.trim()) &&
-          fields.aspectRatio
-        ) {
-          args.aspectRatio = fields.aspectRatio;
-        }
-      }
-      if (step.tool === "crayo.import_asset") {
-        const fields = crayoImportFieldsFromGoal(run.goal);
-        if ((typeof args.url !== "string" || !args.url.trim()) && fields.url) args.url = fields.url;
-        if ((typeof args.name !== "string" || !args.name.trim()) && fields.name)
-          args.name = fields.name;
-      }
-      if (step.tool === "crayo.export_project") {
-        const fields = crayoExportFieldsFromGoal(run.goal);
-        if ((typeof args.projectId !== "string" || !args.projectId.trim()) && fields.projectId) {
-          args.projectId = fields.projectId;
-        }
-      }
-      if (step.tool === "crayo.ingest_to_library") {
-        const fields = crayoIngestFieldsFromGoal(run.goal);
-        if ((typeof args.url !== "string" || !args.url.trim()) && fields.url) args.url = fields.url;
-        if ((typeof args.title !== "string" || !args.title.trim()) && fields.title)
-          args.title = fields.title;
-      }
-      if (run.skillId && (step.tool === "clipping.run_skill" || step.tool === "skills.invoke")) {
-        args.skillId = run.skillId;
-      }
-      if (!run.clientId && CLIENT_MUTATING_TOOLS[step.tool]) {
-        await insertIteration({
-          runId,
-          index: stepIndex + 1,
-          kind: "error",
-          stepId: step.id,
-          toolName: step.tool,
-          resultSummary: "Tool needs a pinned client.",
-          status: "error",
-        });
-        continue;
-      }
-
-      let attempt = 0;
-      let done = false;
+    let args: Record<string, unknown> = { ...step.args };
+    if (run.clientId) {
+      args.clientId = run.clientId;
       if (
-        step.tool === "crayo.run_short" ||
-        step.tool === "crayo.run_autoclip" ||
-        step.tool === "crayo.generate_voiceover" ||
-        step.tool === "crayo.generate_image" ||
-        step.tool === "crayo.export_project"
+        (step.tool === "clipping.run_skill" || step.tool === "skills.invoke") &&
+        args.arguments &&
+        typeof args.arguments === "object" &&
+        !Array.isArray(args.arguments)
       ) {
-        await insertIteration({
-          runId,
-          index: stepIndex + 1,
-          kind: "observe",
-          stepId: step.id,
-          toolName: step.tool,
-          resultSummary:
-            step.tool === "crayo.generate_voiceover"
-              ? "Calling Crayo voiceover. Credits spend per second of audio. This is waiting on api.crayo.ai — not frozen."
-              : step.tool === "crayo.generate_image"
-                ? "Calling Crayo image generator (1 image credit). This is waiting on api.crayo.ai — not frozen."
-                : step.tool === "crayo.export_project"
-                  ? "Queueing a Crayo export. Renders can take a few minutes. This is waiting on api.crayo.ai — not frozen."
-                  : step.tool === "crayo.run_autoclip" &&
-                      mediaSourceKind(String(args.url ?? "")) === "fetch"
-                    ? "Fetching the page link in a Daytona sandbox (yt-dlp), uploading it to Crayo, then AutoClipping. Up to ~4 minutes for a long video. Progress lines follow — not frozen."
-                    : "Calling Crayo now. Image, voice, and export can take up to 3 minutes. This is waiting on api.crayo.ai — not frozen.",
-          status: "running",
-        });
+        args.arguments = {
+          ...(args.arguments as Record<string, unknown>),
+          clientId: run.clientId,
+        };
       }
-      const onProgress = async (message: string) => {
+    }
+    args = fillStepArgs(step.tool, args, run.goal);
+    if (run.skillId && (step.tool === "clipping.run_skill" || step.tool === "skills.invoke")) {
+      args.skillId = run.skillId;
+    }
+    if (!run.clientId && CLIENT_MUTATING_TOOLS[step.tool]) {
+      await note("error", "Tool needs a pinned client.");
+      return { kind: "held", reason: "NO_CLIENT" };
+    }
+    let attempt = 0;
+    if (
+      step.tool === "crayo.run_short" ||
+      step.tool === "crayo.run_autoclip" ||
+      step.tool === "crayo.generate_voiceover" ||
+      step.tool === "crayo.generate_image" ||
+      step.tool === "crayo.export_project"
+    ) {
+      await insertIteration({
+        runId,
+        index: stepIndex + 1,
+        kind: "observe",
+        stepId: step.id,
+        toolName: step.tool,
+        resultSummary:
+          step.tool === "crayo.generate_voiceover"
+            ? "Calling Crayo voiceover. Credits spend per second of audio. This is waiting on api.crayo.ai — not frozen."
+            : step.tool === "crayo.generate_image"
+              ? "Calling Crayo image generator (1 image credit). This is waiting on api.crayo.ai — not frozen."
+              : step.tool === "crayo.export_project"
+                ? "Queueing a Crayo export. Renders can take a few minutes. This is waiting on api.crayo.ai — not frozen."
+                : step.tool === "crayo.run_autoclip" &&
+                    mediaSourceKind(String(args.url ?? "")) === "fetch"
+                  ? "Fetching the page link in a Daytona sandbox (yt-dlp), uploading it to Crayo, then AutoClipping. Up to ~4 minutes for a long video. Progress lines follow — not frozen."
+                  : "Calling Crayo now. Image, voice, and export can take up to 3 minutes. This is waiting on api.crayo.ai — not frozen.",
+        status: "running",
+      });
+    }
+    const onProgress = async (message: string) => {
+      await insertIteration({
+        runId,
+        index: stepIndex + 1,
+        kind: "observe",
+        stepId: step.id,
+        toolName: step.tool,
+        resultSummary: message.slice(0, 500),
+        status: "running",
+      }).catch(() => {});
+    };
+    for (;;) {
+      const started = Date.now();
+      try {
+        const result = await executeAgentTool({
+          name: step.tool,
+          payload: args,
+          actorId,
+          onProgress,
+          runId,
+        });
+        await writeAuditLog({
+          requestId: runId,
+          actor: { source: "api" as const, keyId: null, label: actorId },
+          action: step.tool,
+          entityType: "agent_run",
+          entityId: runId,
+          playbookId: run.preset,
+          runId,
+          result: "ok",
+        });
+        const proof = await insertIteration({
+          runId,
+          index: stepIndex + 1,
+          kind: "tool",
+          stepId: step.id,
+          toolName: step.tool,
+          argsSummary: summarize(args),
+          resultSummary: summarize(result.data),
+          screenshotRef: result.screenshotRef,
+          screenshotDataUrl: result.screenshotDataUrl,
+          durationMs: Date.now() - started,
+          status: "ok",
+        });
         await insertIteration({
           runId,
           index: stepIndex + 1,
           kind: "observe",
           stepId: step.id,
           toolName: step.tool,
-          resultSummary: message.slice(0, 500),
-          status: "running",
-        }).catch(() => {});
-      };
-      while (attempt <= AGENT_STEP_RETRIES && !done) {
-        const started = Date.now();
-        try {
-          const result = await executeAgentTool({
-            name: step.tool,
-            payload: args,
-            actorId,
-            onProgress,
-            runId,
-          });
-          await writeAuditLog({
-            requestId: runId,
-            actor: { source: "api" as const, keyId: null, label: actorId },
-            action: step.tool,
-            entityType: "agent_run",
-            entityId: runId,
-            playbookId: run.preset,
-            runId,
-            result: "ok",
-          });
-          await insertIteration({
-            runId,
-            index: stepIndex + 1,
-            kind: "tool",
-            stepId: step.id,
-            toolName: step.tool,
-            argsSummary: summarize(args),
-            resultSummary: summarize(result.data),
-            screenshotRef: result.screenshotRef,
-            screenshotDataUrl: result.screenshotDataUrl,
-            durationMs: Date.now() - started,
-            status: "ok",
-          });
-          await insertIteration({
-            runId,
-            index: stepIndex + 1,
-            kind: "observe",
-            stepId: step.id,
-            toolName: step.tool,
-            resultSummary: step.successCriteria || "Observed.",
-            status: "ok",
-          });
-          outputs[step.id] = asJson(result.data);
-          appendLibraryClips(outputs, result.data);
+          resultSummary: step.successCriteria || "Observed.",
+          status: "ok",
+        });
+        outputs[step.id] = asJson(result.data);
+        appendLibraryClips(outputs, result.data);
 
-          if (result.needsLogin || result.waitingHuman) {
-            await patchAgentRun(runId, {
-              status: "waiting_human",
-              summary:
-                "Needs a human (login, CAPTCHA, or approval). Open Social if this is a session wall.",
-              iterationCount: stepIndex + 1,
-              outputs,
-            });
-            void import("@/lib/server/safety-hooks.server")
-              .then((mod) =>
-                mod.onAgentWaitingHuman({
-                  runId,
-                  summary: "Needs a human (login, CAPTCHA, or approval).",
-                }),
-              )
-              .catch(() => {});
-            return;
-          }
-          if (
-            result.machineStopped &&
-            !policies.socialAutoStartForUpload &&
-            step.tool !== "social.get_machine_status"
-          ) {
-            await patchAgentRun(runId, {
-              status: "waiting_resource",
-              errorCode: "MACHINE_STOPPED",
-              summary:
-                "Social Machine is stopped. Start it on the Social tab, then re-run. Auto-start is off.",
-              iterationCount: stepIndex + 1,
-              outputs,
-            });
-            return;
-          }
-          if (step.tool === "clipping.finish") {
-            done = true;
-            finished = true;
-            break;
-          }
-          done = true;
-        } catch (error) {
-          const code = error instanceof Error ? error.message : "TOOL_FAILED";
-          // Provider detail (Crayo/Higgsfield message) — operator-safe, never a credential.
-          const detail =
-            error &&
-            typeof error === "object" &&
-            "detail" in error &&
-            typeof (error as { detail?: unknown }).detail === "string"
-              ? (error as { detail: string }).detail.trim().slice(0, 300)
-              : "";
-          // The generic VALIDATION copy names the Crayo cards; for any other tool say which
-          // step was starved of input instead (e.g. verify_upload without a jobId).
-          const base =
-            code === "VALIDATION" && !step.tool.startsWith("crayo.")
-              ? `${step.tool} was called without the input it needs. Supply it (a pinned client, job id, or URL as the step describes), then re-run.`
-              : explainAgentToolError(code);
-          const explained =
-            detail && detail !== code ? `${base}\n\nProvider said: ${detail}` : base;
-          await writeAuditLog({
-            requestId: runId,
-            actor: { source: "api" as const, keyId: null, label: actorId },
-            action: step.tool,
-            entityType: "agent_run",
-            entityId: runId,
-            playbookId: run.preset,
-            runId,
-            result: "error",
-            errorCode: code.slice(0, 80),
+        if (result.needsLogin || result.waitingHuman) {
+          await patchAgentRun(runId, {
+            status: "waiting_human",
+            summary:
+              "Needs a human (login, CAPTCHA, or approval). Open Social if this is a session wall.",
+            iterationCount: stepIndex + 1,
+            outputs,
           });
-          if (code === "MEDIA_FETCH_PENDING") {
-            // The fetch/upload/AutoClip now runs as a background job; ticks (Agent tab polling
-            // and the ops cron) finish the run. Nothing else in this plan can proceed before it.
-            // startMediaFetchJob already persisted its state under `outputs.mediaFetch`; this
-            // loop's in-memory `outputs` predates that save, so merge it back in rather than
-            // overwriting it — otherwise the first tick sees no state and fails the run.
-            const parked = await getAgentRun(runId);
-            const mediaFetch = parked?.outputs?.mediaFetch;
-            await patchAgentRun(runId, {
-              status: "waiting_resource",
-              errorCode: "MEDIA_FETCH",
-              iterationCount: stepIndex + 1,
-              outputs: mediaFetch === undefined ? outputs : { ...outputs, mediaFetch },
-            });
-            return;
-          }
-          if (code === "MACHINE_STOPPED") {
-            await insertIteration({
-              runId,
-              index: stepIndex + 1,
-              kind: "decide",
-              stepId: step.id,
-              toolName: step.tool,
-              resultSummary: "MACHINE_STOPPED — waiting for a human to Start the Social Machine.",
-              status: "error",
-            });
-            await patchAgentRun(runId, {
-              status: "waiting_resource",
-              errorCode: "MACHINE_STOPPED",
-              summary: "Social Machine is stopped. Auto-start is off. Start it, then re-run.",
-              iterationCount: stepIndex + 1,
-              outputs,
-            });
-            return;
-          }
-          if (retryable(code) && attempt < AGENT_STEP_RETRIES) {
-            await patchAgentRun(runId, { status: "backoff" });
-            const snap = xaiRateLimitSnapshot();
-            const wait = snap.backoffUntil
-              ? Math.max(Date.parse(snap.backoffUntil) - Date.now(), 1500)
-              : 1500 * 2 ** attempt + Math.floor(Math.random() * 400);
-            await insertIteration({
-              runId,
-              index: stepIndex + 1,
-              kind: "backoff",
-              stepId: step.id,
-              resultSummary: snap.message ?? `Transient ${code} — retrying…`,
-              status: "ok",
-            });
-            await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 20_000)));
-            await patchAgentRun(runId, { status: "stepping" });
-            attempt += 1;
-            continue;
-          }
+          void import("@/lib/server/safety-hooks.server")
+            .then((mod) =>
+              mod.onAgentWaitingHuman({
+                runId,
+                summary: "Needs a human (login, CAPTCHA, or approval).",
+              }),
+            )
+            .catch(() => {});
+          return { kind: "stop", reason: "WAITING_HUMAN" };
+        }
+        if (
+          result.machineStopped &&
+          !policies.socialAutoStartForUpload &&
+          step.tool !== "social.get_machine_status"
+        ) {
+          await patchAgentRun(runId, {
+            status: "waiting_resource",
+            errorCode: "MACHINE_STOPPED",
+            summary:
+              "Social Machine is stopped. Start it on the Social tab, then re-run. Auto-start is off.",
+            iterationCount: stepIndex + 1,
+            outputs,
+          });
+          return { kind: "stop", reason: "MACHINE_STOPPED" };
+        }
+        await patchAgentRun(runId, { outputs, iterationCount: stepIndex + 1 });
+        return { kind: "landed", evidence: `iteration:${proof.id}` };
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "TOOL_FAILED";
+        // Provider detail (Crayo/Higgsfield message) — operator-safe, never a credential.
+        const detail =
+          error &&
+          typeof error === "object" &&
+          "detail" in error &&
+          typeof (error as { detail?: unknown }).detail === "string"
+            ? (error as { detail: string }).detail.trim().slice(0, 300)
+            : "";
+        // The generic VALIDATION copy names the Crayo cards; for any other tool say which
+        // step was starved of input instead (e.g. verify_upload without a jobId).
+        const base =
+          code === "VALIDATION" && !step.tool.startsWith("crayo.")
+            ? `${step.tool} was called without the input it needs. Supply it (a pinned client, job id, or URL as the step describes), then re-run.`
+            : explainAgentToolError(code);
+        const explained =
+          detail && detail !== code ? `${base}\n\nProvider said: ${detail}` : base;
+        await writeAuditLog({
+          requestId: runId,
+          actor: { source: "api" as const, keyId: null, label: actorId },
+          action: step.tool,
+          entityType: "agent_run",
+          entityId: runId,
+          playbookId: run.preset,
+          runId,
+          result: "error",
+          errorCode: code.slice(0, 80),
+        });
+        if (code === "MEDIA_FETCH_PENDING") {
+          // The fetch/upload/AutoClip now runs as a background job; ticks (Agent tab polling
+          // and the ops cron) finish the run. Nothing else in this plan can proceed before it.
+          // startMediaFetchJob already persisted its state under `outputs.mediaFetch`; this
+          // loop's in-memory `outputs` predates that save, so merge it back in rather than
+          // overwriting it — otherwise the first tick sees no state and fails the run.
+          const parked = await getAgentRun(runId);
+          const mediaFetch = parked?.outputs?.mediaFetch;
+          await patchAgentRun(runId, {
+            status: "waiting_resource",
+            errorCode: "MEDIA_FETCH",
+            iterationCount: stepIndex + 1,
+            outputs: mediaFetch === undefined ? outputs : { ...outputs, mediaFetch },
+          });
+          return { kind: "stop", reason: "MEDIA_FETCH" };
+        }
+        if (code === "MACHINE_STOPPED") {
           await insertIteration({
             runId,
             index: stepIndex + 1,
-            kind: "error",
+            kind: "decide",
             stepId: step.id,
             toolName: step.tool,
-            argsSummary: summarize(args),
-            resultSummary: explained.slice(0, 800),
+            resultSummary: "MACHINE_STOPPED — waiting for a human to Start the Social Machine.",
             status: "error",
           });
-          if (
-            code === "AI_TIER_GATED" ||
-            isFatalAgentToolError(code) ||
-            step.tool.startsWith("crayo.")
-          ) {
-            const summary = explained.slice(0, 800);
-            await patchAgentRun(runId, {
-              status: "failed",
-              errorCode: code.slice(0, 80),
-              summary,
-              finishedAt: new Date().toISOString(),
-              iterationCount: stepIndex + 1,
-              outputs,
-            });
-            await emitRunEvent("agent.run.failed", runId, { reason: code });
-            return;
-          }
-          done = true;
+          await patchAgentRun(runId, {
+            status: "waiting_resource",
+            errorCode: "MACHINE_STOPPED",
+            summary: "Social Machine is stopped. Auto-start is off. Start it, then re-run.",
+            iterationCount: stepIndex + 1,
+            outputs,
+          });
+          return { kind: "stop", reason: "MACHINE_STOPPED" };
         }
-      }
-      stepIndex += 1;
-      await patchAgentRun(runId, { iterationCount: stepIndex });
-    }
-
-    if (run.preset === "clipping-full-package" && run.skillId && allow.has("clipping.run_skill")) {
-      try {
-        const pack = await executeAgentTool({
-          name: "clipping.run_skill",
-          payload: {
-            skillId: run.skillId,
-            arguments: {
-              clientId: run.clientId,
-              ideas: outputs.ideas,
-              titles: outputs.titles,
-              thumbnailUrl:
-                outputs.thumb && typeof outputs.thumb === "object"
-                  ? (outputs.thumb as { url?: string }).url
-                  : undefined,
-              notes: "Assembled by clipping-full-package",
-            },
-          },
-          actorId,
+        if (retryable(code) && attempt < AGENT_STEP_RETRIES) {
+          await patchAgentRun(runId, { status: "backoff" });
+          const snap = xaiRateLimitSnapshot();
+          const wait = snap.backoffUntil
+            ? Math.max(Date.parse(snap.backoffUntil) - Date.now(), 1500)
+            : 1500 * 2 ** attempt + Math.floor(Math.random() * 400);
+          await insertIteration({
+            runId,
+            index: stepIndex + 1,
+            kind: "backoff",
+            stepId: step.id,
+            resultSummary: snap.message ?? `Transient ${code} — retrying…`,
+            status: "ok",
+          });
+          await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 20_000)));
+          await patchAgentRun(runId, { status: "stepping" });
+          attempt += 1;
+          continue;
+        }
+        await insertIteration({
+          runId,
+          index: stepIndex + 1,
+          kind: "error",
+          stepId: step.id,
+          toolName: step.tool,
+          argsSummary: summarize(args),
+          resultSummary: explained.slice(0, 800),
+          status: "error",
         });
-        outputs.package = asJson(pack.data);
-      } catch {
-        /* script mode optional when Daytona is down */
+        if (
+          code === "AI_TIER_GATED" ||
+          isFatalAgentToolError(code) ||
+          step.tool.startsWith("crayo.")
+        ) {
+          const summary = explained.slice(0, 800);
+          await patchAgentRun(runId, {
+            status: "failed",
+            errorCode: code.slice(0, 80),
+            summary,
+            finishedAt: new Date().toISOString(),
+            iterationCount: stepIndex + 1,
+            outputs,
+          });
+          await emitRunEvent("agent.run.failed", runId, { reason: code });
+          return { kind: "stop", reason: code.slice(0, 80) };
+        }
+        await patchAgentRun(runId, { iterationCount: stepIndex + 1 });
+        return { kind: "held", reason: code.slice(0, 80) };
       }
     }
+  };
 
-    const summary =
-      (outputs.finish &&
-      typeof outputs.finish === "object" &&
-      "summary" in (outputs.finish as object)
-        ? String((outputs.finish as { summary?: string }).summary)
-        : null) || "Run complete.";
-
-    await insertIteration({
-      runId,
-      index: stepIndex + 1,
-      kind: "complete",
-      resultSummary: summary.slice(0, 2000),
-      status: "ok",
-    });
-    await patchAgentRun(runId, {
-      status: "succeeded",
-      summary: summary.slice(0, 2000),
-      iterationCount: stepIndex,
-      outputs,
-      finishedAt: new Date().toISOString(),
-    });
-    await emitRunEvent("agent.run.succeeded", runId, { preset: run.preset, steps: stepIndex });
-
-    const uniqueTools = Object.keys(outputs).length;
-    if (
-      uniqueTools >= (policies.skillsMinToolCallsToDistill ?? AGENT_PROPOSE_MIN_STEPS) &&
-      policies.skillsProposeOnAgentSuccess !== false
-    ) {
-      void maybeDistillSkillFromRun({ runId, playbookId: run.preset, actorLabel: actorId });
-    }
-  } finally {
-    running.delete(runId);
+  const result = await drivePlan({ graphId: graph, plan, continuum, runStep });
+  if (result.kind === "stopped") {
+    // Every stop but a claim conflict has already written the run's status.
+    await continuum.hold(graph, "run", result.reason);
+    return;
   }
-}
 
-/** Kept for LLM-planned custom goals that still want a tool-calling turn. */
-export async function executeFreeformTurn(input: {
-  runId: string;
-  actorId: string;
-  messages: XaiChatMessage[];
-}): Promise<void> {
-  await routedChat({
-    feature: "agent",
-    messages: input.messages,
-    tools: AGENT_LLM_TOOLS,
-    toolChoice: "auto",
-    temperature: 0.4,
-    maxTokens: 1400,
-    timeoutMs: 90_000,
-    conversationId: input.runId,
-    promptCacheKey: `agent:${input.runId}`,
+  if (
+    !result.held.length &&
+    run.preset === "clipping-full-package" &&
+    run.skillId &&
+    allow.has("clipping.run_skill")
+  ) {
+    try {
+      const pack = await executeAgentTool({
+        name: "clipping.run_skill",
+        payload: {
+          skillId: run.skillId,
+          arguments: {
+            clientId: run.clientId,
+            ideas: outputs.ideas,
+            titles: outputs.titles,
+            thumbnailUrl:
+              outputs.thumb && typeof outputs.thumb === "object"
+                ? (outputs.thumb as { url?: string }).url
+                : undefined,
+            notes: "Assembled by clipping-full-package",
+          },
+        },
+        actorId,
+      });
+      outputs.package = asJson(pack.data);
+    } catch {
+      /* script mode optional when Daytona is down */
+    }
+  }
+
+  const summary =
+    (outputs.finish &&
+    typeof outputs.finish === "object" &&
+    "summary" in (outputs.finish as object)
+      ? String((outputs.finish as { summary?: string }).summary)
+      : null) || "Run complete.";
+
+  if (result.held.length) {
+    const heldSummary = `${result.held.length} step(s) did not finish — ${result.held.join("; ")}`;
+    if (
+      await patchAgentRun(runId, {
+        status: "failed",
+        errorCode: "STEPS_HELD",
+        summary: heldSummary.slice(0, 800),
+        iterationCount: result.steps,
+        outputs,
+        finishedAt: new Date().toISOString(),
+      })
+    ) {
+      await emitRunEvent("agent.run.failed", runId, { reason: "STEPS_HELD" });
+    }
+    await continuum.hold(graph, "run", "STEPS_HELD");
+    return;
+  }
+
+  const proof = await insertIteration({
+    runId,
+    index: result.steps + 1,
+    kind: "complete",
+    resultSummary: summary.slice(0, 2000),
+    status: "ok",
   });
+  const landed = await patchAgentRun(runId, {
+    status: "succeeded",
+    errorCode: null,
+    summary: summary.slice(0, 2000),
+    iterationCount: result.steps,
+    outputs,
+    finishedAt: new Date().toISOString(),
+  });
+  if (!landed) return void (await park());
+  await continuum.send(graph, "run", "LAND", `iteration:${proof.id}`);
+  await emitRunEvent("agent.run.succeeded", runId, { preset: run.preset, steps: result.steps });
+
+  const uniqueTools = Object.keys(outputs).length;
+  if (
+    uniqueTools >= (policies.skillsMinToolCallsToDistill ?? AGENT_PROPOSE_MIN_STEPS) &&
+    policies.skillsProposeOnAgentSuccess !== false
+  ) {
+    void maybeDistillSkillFromRun({ runId, playbookId: run.preset, actorLabel: actorId });
+  }
 }

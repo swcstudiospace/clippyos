@@ -17,6 +17,7 @@ import {
   crayoShortFieldsFromGoal,
   crayoVoiceoverFieldsFromGoal,
   isCrayoMediaUrl,
+  fillStepArgs,
 } from "./agent-crayo.ts";
 
 test("Crayo short goal names the pipeline and never asks for a key", () => {
@@ -95,4 +96,16 @@ test("autoclipSourceProblem accepts direct file links and fetchable page links",
   assert.equal(autoclipSourceProblem("https://www.youtube.com/watch?v=4GcCFZs9ZrA"), null);
   assert.equal(autoclipSourceProblem("https://youtu.be/4GcCFZs9ZrA"), null);
   assert.equal(autoclipSourceProblem("https://www.tiktok.com/@a/video/1"), null);
+});
+
+test("fillStepArgs fills blank arguments from the goal and keeps supplied ones", () => {
+  const goal = buildCrayoAutoclipGoal({ url: "https://example.com/v.mp4", clipCount: 3 });
+  assert.deepEqual(fillStepArgs("crayo.run_autoclip", { url: " " }, goal), {
+    url: "https://example.com/v.mp4",
+    clipCount: 3,
+  });
+  assert.deepEqual(
+    fillStepArgs("crayo.run_autoclip", { url: "https://example.com/mine.mp4", clipCount: 9 }, goal),
+    { url: "https://example.com/mine.mp4", clipCount: 9 },
+  );
 });

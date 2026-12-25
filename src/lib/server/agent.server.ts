@@ -71,6 +71,8 @@ export async function ensureAgentSchema(): Promise<void> {
     await sql.query(`alter table agent_iterations add column if not exists duration_ms integer`);
     await sql.query(`create index if not exists agent_runs_idempotency_idx on agent_runs (idempotency_key)`);
     await sql.query(`alter table agent_runs add column if not exists triggered_by_team_member_id text`);
+    await sql.query(`alter table agent_runs add column if not exists lease_token text`);
+    await sql.query(`alter table agent_runs add column if not exists lease_until timestamptz`);
   })();
   return schemaReady;
 }
@@ -104,6 +106,7 @@ function mapRun(row: Record<string, unknown>): AgentRun {
     cancelRequested: row.cancel_requested === true || row.cancel_requested === "t",
     deadlineAt: row.deadline_at ? String(row.deadline_at) : null,
     startedAt: String(row.started_at ?? ""),
+    updatedAt: row.updated_at ? new Date(row.updated_at as string).toISOString() : null,
     finishedAt: row.finished_at ? String(row.finished_at) : null,
     createdBy: row.created_by ? String(row.created_by) : null,
     triggeredByTeamMemberId: row.triggered_by_team_member_id
@@ -140,7 +143,7 @@ export async function listAgentRuns(limit = 40): Promise<AgentRun[]> {
       .order("started_at", { ascending: false })
       .limit(limit);
     if (!error) return (data ?? []).map((row) => mapRun(row as Record<string, unknown>));
-    if (!isMissingTable(error)) return [];
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
   }
   const sql = await localSql();
   const rows = await sql.query<Record<string, unknown>>(
@@ -155,15 +158,12 @@ export async function getAgentRun(id: string): Promise<AgentRun | null> {
   const admin = await getAgencyAdmin();
   if (admin) {
     const { data, error } = await admin.from("agent_runs").select("*").eq("id", id).maybeSingle();
-    if (!error && data) return mapRun(data as Record<string, unknown>);
+    if (!error) return data ? mapRun(data as Record<string, unknown>) : null;
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
   }
-  try {
-    const sql = await localSql();
-    const rows = await sql.query<Record<string, unknown>>("select * from agent_runs where id = $1", [id]);
-    return rows[0] ? mapRun(rows[0]) : null;
-  } catch {
-    return null;
-  }
+  const sql = await localSql();
+  const rows = await sql.query<Record<string, unknown>>("select * from agent_runs where id = $1", [id]);
+  return rows[0] ? mapRun(rows[0]) : null;
 }
 
 export async function listIterations(runId: string): Promise<AgentIteration[]> {
@@ -176,6 +176,7 @@ export async function listIterations(runId: string): Promise<AgentIteration[]> {
       .eq("run_id", runId)
       .order("idx", { ascending: true });
     if (!error) return (data ?? []).map((row) => mapIteration(row as Record<string, unknown>));
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
   }
   const sql = await localSql();
   const rows = await sql.query<Record<string, unknown>>(
@@ -244,6 +245,7 @@ export async function insertAgentRun(input: {
   if (admin) {
     const { error } = await admin.from("agent_runs").insert(row);
     if (!error) return mapRun(row);
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
   }
   const sql = await localSql();
   await sql.query(
@@ -275,25 +277,97 @@ export async function findRunByIdempotency(key: string, createdBy: string): Prom
       .order("started_at", { ascending: false })
       .limit(1)
       .maybeSingle();
-    if (!error && data) return mapRun(data as Record<string, unknown>);
+    if (!error) return data ? mapRun(data as Record<string, unknown>) : null;
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
   }
-  try {
-    const sql = await localSql();
-    const rows = await sql.query<Record<string, unknown>>(
-      "select * from agent_runs where idempotency_key = $1 and created_by = $2 order by started_at desc limit 1",
-      [key, createdBy],
-    );
-    return rows[0] ? mapRun(rows[0]) : null;
-  } catch {
-    return null;
-  }
+  const sql = await localSql();
+  const rows = await sql.query<Record<string, unknown>>(
+    "select * from agent_runs where idempotency_key = $1 and created_by = $2 order by started_at desc limit 1",
+    [key, createdBy],
+  );
+  return rows[0] ? mapRun(rows[0]) : null;
 }
 
+/** Runs doing work now. Held runs (human, resource, failed) never block a new one. */
 export async function countActiveAgentRuns(): Promise<number> {
-  const runs = await listAgentRuns(30);
-  return runs.filter((row) =>
-    ["queued", "planning", "stepping", "backoff", "waiting_resource"].includes(row.status),
+  const runs = await listAgentRuns(100);
+  return runs.filter(
+    (row) =>
+      ["queued", "planning", "stepping", "backoff"].includes(row.status) ||
+      (row.status === "waiting_resource" && row.errorCode === "MEDIA_FETCH"),
   ).length;
+}
+
+/** Stored statuses a run can still move out of by itself, legacy spellings included. */
+const OPEN_STATUSES = [
+  "queued",
+  "planning",
+  "stepping",
+  "backoff",
+  "waiting_human",
+  "waiting_resource",
+  "running",
+  "paused",
+  "needs_login",
+];
+
+type RunGuard = {
+  /** Statuses the row must currently hold. */
+  from?: string[];
+  notCancelRequested?: boolean;
+  leaseToken?: string;
+  /** Require no lease, or one that expired before this instant. */
+  leaseFreeAt?: string;
+};
+
+/** Conditional update of one run; false when the guard refuses it. */
+async function updateRun(id: string, db: Record<string, unknown>, guard: RunGuard): Promise<boolean> {
+  await ensureAgentSchema();
+  const admin = await getAgencyAdmin();
+  if (admin) {
+    let query = admin.from("agent_runs").update(db).eq("id", id);
+    if (guard.from) query = query.in("status", guard.from);
+    if (guard.notCancelRequested) query = query.eq("cancel_requested", false);
+    if (guard.leaseToken) query = query.eq("lease_token", guard.leaseToken);
+    if (guard.leaseFreeAt)
+      query = query.or(`lease_until.is.null,lease_until.lt."${guard.leaseFreeAt}"`);
+    const { data, error } = await query.select("id");
+    if (!error) return (data ?? []).length > 0;
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
+  }
+  const sql = await localSql();
+  const params: unknown[] = [id];
+  const bind = (value: unknown) => `$${params.push(value)}`;
+  const sets = Object.entries(db).map(([key, value]) => `${key} = ${bind(value)}`);
+  const where = ["id = $1"];
+  if (guard.from) where.push(`status in (${guard.from.map(bind).join(", ")})`);
+  if (guard.notCancelRequested) where.push("cancel_requested = false");
+  if (guard.leaseToken) where.push(`lease_token = ${bind(guard.leaseToken)}`);
+  if (guard.leaseFreeAt)
+    where.push(`(lease_until is null or lease_until < ${bind(guard.leaseFreeAt)})`);
+  const rows = await sql.query(
+    `update agent_runs set ${sets.join(", ")} where ${where.join(" and ")} returning id`,
+    params,
+  );
+  return rows.length > 0;
+}
+
+/** Take or extend the exclusive right to tick a run. */
+export async function leaseAgentRun(
+  id: string,
+  token: string,
+  ms: number,
+  renew = false,
+): Promise<boolean> {
+  return updateRun(
+    id,
+    { lease_token: token, lease_until: new Date(Date.now() + ms).toISOString() },
+    renew ? { leaseToken: token } : { leaseFreeAt: nowIso() },
+  );
+}
+
+export async function releaseAgentRunLease(id: string, token: string): Promise<void> {
+  await updateRun(id, { lease_token: null, lease_until: null }, { leaseToken: token });
 }
 
 export async function patchAgentRun(
@@ -308,8 +382,10 @@ export async function patchAgentRun(
     plan: AgentPlanStep[] | null;
     outputs: Record<string, import("@/lib/skills").JsonValue> | null;
     cancelRequested: boolean;
+    deadlineAt: string | null;
   }>,
-): Promise<void> {
+  guard: { from?: AgentRunStatus[]; leaseToken?: string } = {},
+): Promise<boolean> {
   const stamp = nowIso();
   const db: Record<string, unknown> = { updated_at: stamp };
   if (patch.status) db.status = patch.status;
@@ -321,15 +397,15 @@ export async function patchAgentRun(
   if (patch.plan !== undefined) db.plan_json = patch.plan ? JSON.stringify(patch.plan) : null;
   if (patch.outputs !== undefined) db.outputs_json = patch.outputs ? JSON.stringify(patch.outputs) : null;
   if (patch.cancelRequested !== undefined) db.cancel_requested = patch.cancelRequested;
-  const admin = await getAgencyAdmin();
-  if (admin) {
-    const { error } = await admin.from("agent_runs").update(db).eq("id", id);
-    if (!error) return;
-  }
-  const sql = await localSql();
-  const keys = Object.keys(db);
-  const sets = keys.map((key, i) => `${key} = $${i + 2}`).join(", ");
-  await sql.query(`update agent_runs set ${sets} where id = $1`, [id, ...keys.map((key) => db[key])]);
+  if (patch.deadlineAt !== undefined) db.deadline_at = patch.deadlineAt;
+  // A status write never overwrites a finished, failed or cancelled run. Leaving one of those
+  // (resume, cancel) names the statuses it expects.
+  const cancelling = patch.status === "cancelled";
+  return updateRun(id, db, {
+    from: guard.from ?? (patch.status ? OPEN_STATUSES : undefined),
+    notCancelRequested: Boolean(patch.status) && !cancelling,
+    leaseToken: guard.leaseToken,
+  });
 }
 
 export async function insertIteration(input: {
@@ -369,11 +445,12 @@ export async function insertIteration(input: {
   };
   const admin = await getAgencyAdmin();
   if (admin) {
-    await admin.from("agent_iterations").insert(row);
+    const { error } = await admin.from("agent_iterations").insert(row);
+    if (!error) return mapIteration(row);
+    if (!isMissingTable(error)) throw new Error("DATA_UNAVAILABLE");
   }
-  try {
-    const sql = await localSql();
-    await sql.query(
+  const sql = await localSql();
+  await sql.query(
       `insert into agent_iterations
         (id, run_id, idx, kind, step_id, tool_name, args_summary, result_summary, screenshot_ref, screenshot_data_url, duration_ms, status, created_at)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
@@ -382,8 +459,5 @@ export async function insertIteration(input: {
         row.screenshot_ref, row.screenshot_data_url, row.duration_ms, row.status, row.created_at,
       ],
     );
-  } catch {
-    /* supabase path may already have inserted */
-  }
   return mapIteration(row);
 }

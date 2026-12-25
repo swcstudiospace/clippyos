@@ -6,6 +6,26 @@ versioning follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Resume run** for agent runs that are held (needs a human, waiting on a resource, or failed).
+  A resumed run continues at the step that did not finish.
+
+### Changed
+
+- A run succeeds only when every planned step did its work; a failed or skipped step now marks
+  the run failed with the list of unfinished steps.
+- A run whose process stopped is held for review instead of staying "Stepping", and held runs no
+  longer count against the concurrent-run limit.
+- Grok Bot work that goes silent for 30 minutes is held until the run is resumed.
+- Database write errors now surface instead of falling back to the local store (the fallback
+  remains only for tables that do not exist). Apply `supabase/schema.sql` when upgrading.
+
+### Fixed
+
+- Cancelling a run is no longer overwritten by a late step result.
+- Concurrent background-fetch ticks no longer work the same run twice.
+
 ## [0.1.0] - 2026-08-23
 
 ### Added
