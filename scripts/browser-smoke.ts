@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { chromium } from "playwright";
-import { checkedOutputPath, checkedUrl } from "./browser-guard.ts";
+import { checkedOutputPath, checkedUrl, outputRoots } from "./browser-guard.ts";
 import { computeBrandWarnings } from "./brand-check.ts";
 import {
   authInvariantWarnings,
@@ -49,10 +49,11 @@ if (args.error !== undefined) {
 }
 
 const url = checkedUrl(args.url);
-const outPng = checkedOutputPath(args.outPng, ["/workspace"]);
+const roots = outputRoots(process.env);
+const outPng = checkedOutputPath(args.outPng, roots);
 const derived = derivedPaths(outPng);
-const mobilePng = checkedOutputPath(derived.mobilePng, ["/workspace"]);
-const outJson = checkedOutputPath(derived.verdictJson, ["/workspace"], "verdict JSON");
+const mobilePng = checkedOutputPath(derived.mobilePng, roots);
+const outJson = checkedOutputPath(derived.verdictJson, roots, "verdict JSON");
 
 const MAX_BASELINE_BYTES = 1024 * 1024;
 const baselineRequested = Boolean(args.baseline);
@@ -60,7 +61,7 @@ let baselinePath: string | null = null;
 let baselineResolveError: string | null = null;
 if (baselineRequested) {
   try {
-    baselinePath = checkedOutputPath(realpathSync(args.baseline), ["/workspace"], "baseline");
+    baselinePath = checkedOutputPath(realpathSync(args.baseline), roots, "baseline");
   } catch (err) {
     // realpathSync throws Node's ErrnoException; any other thrower falls through to the fallback.
     const resolveErr = err as NodeJS.ErrnoException | null | undefined;

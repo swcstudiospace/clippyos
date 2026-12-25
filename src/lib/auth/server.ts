@@ -42,6 +42,7 @@ import { emailAndPasswordEnabled } from "./email-password";
 import { publicSignUpEnabled } from "./public-signup";
 import { GROK_PROVIDERS } from "./providers";
 import { pgliteDialect } from "./pglite-dialect";
+import { brokerAccountSubject, brokerCallbackPath } from "./broker-callback";
 import { GROK_ISSUER_DEFAULT, PREVIEW_ALLOWED_HOSTS } from "./preview";
 import { resolveGrokBrokerClient } from "./broker-client";
 import { resolveGoogleSocial, resolveTwitterSocial } from "./google-social";
@@ -171,6 +172,7 @@ const grokOAuthPlugin = (!authDisabled && grokClientId && grokClientSecret)
         tokenUrl: grokTokenUrl,
         userInfoUrl: grokUserInfoUrl,
         scopes: ["openid", "profile", "email"],
+        accountSubject: brokerAccountSubject,
         // `prompt: "login"` forces the broker to re-authenticate against the
         // upstream on every sign-in instead of silently reusing an existing
         // broker session. Combined with the broker sending Google
@@ -273,7 +275,9 @@ export const auth = betterAuth({
   plugins: [
     // One genericOAuth provider per upstream (when auth is on), all federating
     // to the broker with the SAME client and differing only by the `idp` hint.
-    ...(grokOAuthPlugin ? [grokOAuthPlugin] : []),
+    ...(grokOAuthPlugin
+      ? [grokOAuthPlugin, brokerCallbackPath(GROK_PROVIDERS.map((p) => p.providerId))]
+      : []),
 
     // Accept `Authorization: Bearer <session-token>` as an alternative to the
     // cookie. Needed for the LIVE PREVIEW: the app runs in an embedded iframe

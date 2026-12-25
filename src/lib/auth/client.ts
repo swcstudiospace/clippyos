@@ -1,4 +1,3 @@
-import { genericOAuthClient } from "better-auth/client/plugins";
 import { createAuthClient } from "better-auth/react";
 import { runPreSignInSignOut, runSignOut } from "../../../scripts/sign-out-plan.ts";
 import { GROK_PROVIDERS } from "./providers.ts";
@@ -19,7 +18,6 @@ import { assignOAuthUrl, oauthNavigationMode, readStandaloneDisplay } from "./oa
  * the visitor stays signed in.
  */
 export const authClient = createAuthClient({
-  plugins: [genericOAuthClient()],
   fetchOptions: {
     onRequest(ctx) {
       const token = getBearerToken();
@@ -194,19 +192,8 @@ export async function signIn(
     if (navMode === "browser-tab" && (!oauthTab || oauthTab.closed)) {
       throw new Error("Allow pop-ups so Google sign-in can stay in this browser instead of the system Google app.");
     }
-    if (providerId === "google" || providerId === "twitter") {
-      const { data, error } = await authClient.signIn.social({
-        provider: providerId,
-        callbackURL,
-        errorCallbackURL,
-        disableRedirect: true,
-      });
-      navigateToAuthorizeUrl(requireOAuthRedirectUrl(providerId, data, error), oauthTab);
-      return;
-    }
-
-    const { data, error } = await authClient.signIn.oauth2({
-      providerId,
+    const { data, error } = await authClient.signIn.social({
+      provider: providerId,
       callbackURL,
       errorCallbackURL,
       disableRedirect: true,
