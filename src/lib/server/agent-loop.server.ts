@@ -347,7 +347,6 @@ export async function resumeAgentRun(id: string, actorId: string): Promise<void>
   await reconcileAgentRuns();
   if ((await countActiveAgentRuns()) >= AGENT_MAX_CONCURRENT) throw new Error("AGENT_BUSY");
   const grok = await import("@/lib/server/grok-bot.server");
-  await grok.reconcileGrokBotWork();
   const botRun = await grok.hasGrokBotWork("runId", id);
   // A run handed to the bot is only ever resumed there; finished bot work has nothing to requeue.
   if (
@@ -522,13 +521,7 @@ async function runPlan(run: AgentRun, actorId: string): Promise<void> {
 
   const runStep = async (step: AgentPlanStep, stepIndex: number): Promise<StepOutcome> => {
     const live = await getAgentRun(runId);
-    if (
-      !live ||
-      live.status === "cancelled" ||
-      live.status === "failed" ||
-      live.status === "succeeded" ||
-      live.cancelRequested
-    ) {
+    if (!live || live.status === "cancelled" || live.cancelRequested) {
       return { kind: "stop", reason: "CANCELLED" };
     }
     if (live.deadlineAt && Date.parse(live.deadlineAt) < Date.now()) {

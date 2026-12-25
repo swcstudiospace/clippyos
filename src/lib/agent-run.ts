@@ -45,9 +45,7 @@ export async function drivePlan(input: {
       return { kind: "stopped", reason: "STEP_CLAIMED" };
     const outcome = await input.runStep(step, index);
     if (outcome.kind === "landed") {
-      if (!(await continuum.send(graphId, nodeId, "LAND", outcome.evidence))) {
-        return { kind: "stopped", reason: "STEP_CLAIMED" };
-      }
+      await continuum.send(graphId, nodeId, "LAND", outcome.evidence);
       if (finish) break;
       continue;
     }
